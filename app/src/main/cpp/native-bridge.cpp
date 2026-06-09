@@ -41,7 +41,8 @@ std::string jstr(JNIEnv *env, jstring s) {
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_rockmary_armlab_engine_NativeBridge_runProcess(
-        JNIEnv *env, jobject /*thiz*/, jstring jExePath, jobjectArray jArgs, jstring jCwd) {
+        JNIEnv *env, jobject /*thiz*/, jstring jExePath, jobjectArray jArgs, jstring jCwd,
+        jobjectArray jEnv) {
 
     const std::string exePath = jstr(env, jExePath);
     const std::string cwd = jstr(env, jCwd);
@@ -61,6 +62,17 @@ Java_com_rockmary_armlab_engine_NativeBridge_runProcess(
     argv.reserve(argvStr.size() + 1);
     for (auto &s : argvStr) argv.push_back(const_cast<char *>(s.c_str()));
     argv.push_back(nullptr);
+
+    // Extra environment entries ("KEY=VALUE") to set in the child before exec.
+    std::vector<std::string> envStr;
+    if (jEnv != nullptr) {
+        const jsize n = env->GetArrayLength(jEnv);
+        for (jsize i = 0; i < n; ++i) {
+            auto e = reinterpret_cast<jstring>(env->GetObjectArrayElement(jEnv, i));
+            envStr.push_back(jstr(env, e));
+            env->DeleteLocalRef(e);
+        }
+    }
 
     auto fail = [&](const std::string &msg) -> jstring {
         return env->NewStringUTF(("error " + msg).c_str());
@@ -84,6 +96,12 @@ Java_com_rockmary_armlab_engine_NativeBridge_runProcess(
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[1]);
+        for (auto &kv : envStr) {
+            const auto eq = kv.find('=');
+            if (eq != std::string::npos) {
+                setenv(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str(), 1);
+            }
+        }
         if (!cwd.empty()) {
             if (chdir(cwd.c_str()) != 0) {
                 dprintf(STDERR_FILENO, "chdir failed: %s\n", strerror(errno));

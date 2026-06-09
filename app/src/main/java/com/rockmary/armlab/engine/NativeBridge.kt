@@ -8,9 +8,15 @@ object NativeBridge {
 
     /**
      * Fork + exec [exePath] with [args] in working dir [cwd], capturing combined
-     * stdout/stderr. Returns a string whose first line is the status
-     * ("exit <code>" | "signal <n>" | "error <msg>") and whose remainder is the
-     * process output.
+     * stdout/stderr. [env] holds extra "KEY=VALUE" entries set in the child before
+     * exec (e.g. LD_LIBRARY_PATH for the bundled toolchain). Returns a string whose
+     * first line is the status ("exit <code>" | "signal <n>" | "error <msg>") and
+     * whose remainder is the process output.
      */
-    external fun runProcess(exePath: String, args: Array<String>, cwd: String): String
+    external fun runProcess(
+        exePath: String,
+        args: Array<String>,
+        cwd: String,
+        env: Array<String>,
+    ): String
 }
