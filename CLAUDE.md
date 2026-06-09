@@ -4,7 +4,24 @@
 **ARM Lab**: a native Android app that assembles, links, and **really executes**
 ARM assembly on the device's own CPU, with a debugger (step / breakpoints /
 registers / memory) and two authoring modes (typed text + Blockly visual blocks).
-See `PLAN.md` for the full plan.
+See `PLAN.md` for the full plan and live build-order status.
+
+## Current status (updated 2026-06-09) — where we left off
+**Working & verified on device (Redmi Note 8T, Android 11, arm64 + arm32-capable):**
+- Skeleton Compose UI: arch toggle (ARM64/ARM32), code editor, Run, console.
+- Real end-to-end pipeline for **both ARM64 and ARM32**: editor source → `as` →
+  `ld.bfd -static -e _start` → `execve(prog)` → output in console. Both hello-worlds
+  print and exit 0. SELinux audit shows `avc: granted` execute + dlopen from
+  `filesDir` under `untrusted_app_27`; **no denials** — the targetSdk-28 mechanism
+  is confirmed on real hardware.
+- Toolchain = GNU binutils 2.46.0 (Termux build) bundled in assets, per arch.
+
+**Next up (task #4 in PLAN build order):** the **ptrace debug engine** —
+`ptrace_debugger.cpp`, single-step + register view, wired to a debugger screen.
+Then breakpoints + memory inspector, then the Blockly block editor.
+
+**Git:** work is on `master` (the user pushes themselves — do NOT push unless
+asked). Commits so far cover scaffold→config→skeleton→exec-validation→arm64→arm32.
 
 ## Non-negotiable constraints — DO NOT "fix" these
 - **Real execution, not emulation.** Do not propose Unicorn/QEMU; the point is
@@ -27,27 +44,39 @@ See `PLAN.md` for the full plan.
 - Jetpack Compose + Material3.
 
 ## Where things live
-- `app/src/main/java/com/rockmary/armlab/` — Kotlin (UI, ViewModel, JNI decls).
-- `app/src/main/cpp/` — JNI C++ (`native-bridge.cpp`, `ptrace_debugger.cpp`) +
-  `CMakeLists.txt`.
-- `app/src/main/jniLibs/{arm64-v8a,armeabi-v7a}/lib*.so` — bundled `as`/`ld`
-  (executed from `nativeLibraryDir`; name them `lib*.so` so they extract with exec
-  perms).
-- `app/src/main/assets/blockly/` — offline Blockly + custom blocks/generator.
-- `app/src/main/assets/examples/` — sample `.s` programs.
+- `app/src/main/java/com/rockmary/armlab/`
+  - `MainActivity.kt`, `ui/EditorScreen.kt`, `ui/AsmViewModel.kt`
+  - `engine/ArchMode.kt` (ARM64/ARM32 + seeded examples),
+    `engine/AsmEngine.kt` (the pipeline, arch-generic via a `Toolchain` table),
+    `engine/NativeBridge.kt` (JNI decl).
+- `app/src/main/cpp/` — `native-bridge.cpp` (`runProcess`) + `CMakeLists.txt`.
+  **`ptrace_debugger.cpp` does not exist yet** — that's the next task.
+- `app/src/main/assets/toolchain/{arm64,arm32}/` — bundled `as`, `ld.bfd` + their
+  dependency `.so` (libbfd, libctf, libsframe, libz, libzstd; arm64 also libopcodes).
+- `app/src/main/assets/smoke/hello_arm64` — known-good static ELF fixture (no longer
+  on the run path; kept for exec-path regression testing). Built by
+  `tools/smoke/build.sh` with NDK clang.
+- TODO dirs (not created yet): `assets/blockly/`, a debugger screen.
 
 ## Key mechanics to remember
-- **Toolchain exec**: bundled binaries run from `applicationInfo.nativeLibraryDir`
-  (read-only, exec-able). Needs `useLegacyPackaging = true` +
-  `extractNativeLibs="true"`.
-- **Generated binary exec**: written to `filesDir`, `chmod 0700`, exec'd — relies on
-  targetSdk 28.
+- **Toolchain delivery (IMPORTANT — not the jniLibs approach):** the bundled `as`/`ld`
+  are **dynamically linked** and need dep `.so` whose names (`libz.so.1`,
+  `libctf.so.0`, …) don't match jniLibs' `*.so` rule, so they ship as **assets**.
+  `AsmEngine.ensureToolchain()` extracts them to `filesDir/toolchain/<arch>` once per
+  version stamp, then we exec with `LD_LIBRARY_PATH=<that dir>`. (`useLegacyPackaging`
+  is still set, harmless, but we don't rely on `nativeLibraryDir` for the toolchain.)
+- **The pipeline** (`AsmEngine.assembleAndRun`): write source to
+  `filesDir/work/<arch>/prog.s` → run `as` → `ld.bfd -static -e _start` → `chmod`
+  + exec `prog`. Each stage goes through `NativeBridge.runProcess(exe, args, cwd, env)`.
+- **`runProcess`** (native): fork, dup stdout+stderr to one pipe, `setenv` each
+  `KEY=VALUE` from `env`, `chdir(cwd)`, `execv`; parent drains to EOF then `waitpid`.
+  Returns `"exit N|signal N|error msg\n<output>"`, parsed by `AsmEngine.parse`.
 - **Static link** (`ld -static -e _start`, no libc) → bare ELF doing raw `svc #0`
   syscalls. Hello-world = `write`(fd 1) + `exit`.
-- **Debugger** = ptrace in C++: `fork` → child `PTRACE_TRACEME` + `execv`; parent
-  steps via `PTRACE_SINGLESTEP`, reads regs via `PTRACE_GETREGSET`/`NT_PRSTATUS`,
-  breakpoints via `brk`/`bkpt` patching with `PTRACE_POKETEXT`, memory via
-  `/proc/<pid>/mem`.
+- **Debugger (TODO)** = ptrace in C++: `fork` → child `PTRACE_TRACEME` + `execv`;
+  parent steps via `PTRACE_SINGLESTEP`, reads regs via `PTRACE_GETREGSET`/
+  `NT_PRSTATUS`, breakpoints via `brk`/`bkpt` patching with `PTRACE_POKETEXT`, memory
+  via `/proc/<pid>/mem`.
 
 ## Build / install / test
 - Build + install debug: `./gradlew installDebug`
@@ -56,10 +85,29 @@ See `PLAN.md` for the full plan.
 - A device/emulator is required to actually run assembly. arm32 tests need a target
   with 32-bit support (most emulator images, older devices).
 
+## Working with the test device (Redmi Note 8T, MIUI / Android 11)
+- ADB is at `/opt/__my_files__/apps/android-sdk/platform-tools/adb`. NDK 27.3.13750724
+  + CMake 3.22.1 are installed under that SDK.
+- **MIUI blocks `adb shell input tap` into the app** (`INJECT_EVENTS` SecurityException).
+  We **cannot drive the UI remotely** — ask the user to tap and report, then verify
+  via logcat (`adb logcat -d | grep -iE 'avc:|armlab'`) and `run-as com.rockmary.armlab`.
+- **`screencap` often returns a black PNG on the first try** on this device; a second
+  capture usually works.
+- Inspect the app sandbox: `adb shell run-as com.rockmary.armlab ls -l files/...`.
+
+## Sourcing more Termux binaries (how the toolchain was obtained)
+Index: `curl -fsSL https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-<aarch64|arm>/Packages.gz`.
+A `.deb` is an `ar` archive → `tar xf data.tar.xz`; Termux installs under
+`data/data/com.termux/files/usr/{bin,lib}`. Resolve the full DT_NEEDED closure with
+`readelf -d` and copy each dep to its SONAME filename (e.g. `libctf.so.0`). binutils
+deps: libbfd, libopcodes(arm64 only), libctf, libsframe, libz, libzstd.
+
 ## Gotchas
 - **`avc: denied` in logcat** = the SELinux exec path regressed (e.g. someone bumped
   targetSdk, or exec'd from the wrong dir). First thing to check if execution fails.
+  (Normal/expected lines are `avc: granted` for our toolchain — those are fine.)
 - **ptrace single-step quirks** vary by vendor kernel; may need per-device handling.
 - **WebView too old** on ancient arm32 phones → block mode must disable gracefully;
   never let it break text mode.
-- **GPL**: binutils is GPLv3 — keep the source-offer/attribution in README intact.
+- **GPL**: binutils is GPLv3 — keep the source-offer/attribution in `THIRD_PARTY.md`
+  and README intact.

@@ -101,22 +101,30 @@ the NDK. **License:** binutils is GPLv3 — bundle/offer source (see README).
 - `AndroidManifest.xml`: `android:extractNativeLibs="true"` on `<application>`.
 
 ## Layout (added under the scaffold)
-- `app/src/main/cpp/{native-bridge.cpp, ptrace_debugger.cpp, CMakeLists.txt}`
-- `app/src/main/jniLibs/{arm64-v8a,armeabi-v7a}/lib*.so` — toolchain
+- `app/src/main/cpp/{native-bridge.cpp, CMakeLists.txt}` (ptrace_debugger.cpp: TODO)
+- `app/src/main/assets/toolchain/{arm64,arm32}/` — bundled binutils (as, ld.bfd +
+  dependency .so). *Note:* shipped as **assets** (not jniLibs) because deps like
+  `libz.so.1`/`libctf.so.0` don't match jniLibs' `*.so` rule; extracted to
+  `filesDir/toolchain/<arch>` at first run and exec'd with `LD_LIBRARY_PATH`.
+- `app/src/main/assets/smoke/hello_arm64` — known-good static ELF fixture.
 - `app/src/main/assets/blockly/` — Blockly lib, `arm_blocks.js`,
-  `arm_generator.js`, `index.html`
-- `app/src/main/assets/examples/*.s`
-- Kotlin: `MainActivity`, `EditorScreen`, `BlockEditorScreen`, `DebuggerScreen`,
-  `AsmEngine.kt` (JNI), `BlocklyBridge.kt`, a ViewModel
+  `arm_generator.js`, `index.html` (TODO)
+- Kotlin: `MainActivity`, `EditorScreen`, `AsmViewModel`, `engine/{AsmEngine,
+  NativeBridge,ArchMode}`. TODO: `BlockEditorScreen`, `DebuggerScreen`,
+  `BlocklyBridge`.
 
-## Build order
-0. Docs: `PLAN.md`, `CLAUDE.md`, `README.md`. ✅
-1. Gradle/NDK config + skeleton UI (editor + Run + console), builds & installs.
-2. Bundle arm64 `as`+`ld`; JNI compile→exec pipeline; arm64 hello-world on device.
-3. arm32 toolchain + mode switch; graceful failure on 64-bit-only CPUs.
-4. ptrace debug engine: single-step + register view.
-5. Breakpoints + memory inspector; polish debugger UI.
-6. Blockly block editor + text⇄block toggle.
+## Build order / status (updated 2026-06-09)
+0. ✅ Docs: `PLAN.md`, `CLAUDE.md`, `README.md`.
+1. ✅ Gradle/NDK config (targetSdk 28, ABIs, CMake) + skeleton UI (editor + arch
+   toggle + Run + console). Builds & installs.
+2. ✅ arm64 pipeline: bundled Termux binutils 2.46.0; source→`as`→`ld`→`execve`.
+   **Verified on device** (Redmi Note 8T, Android 11): "Hello, ARM64", exit 0,
+   SELinux `avc: granted` for exec + dlopen from filesDir, no denials.
+3. ✅ arm32 toolchain (32-bit Termux build) + arch-generic engine + graceful
+   64-bit-only handling. **Verified on device**: "Hello, ARM32", exit 0.
+4. ⏭️ **NEXT** — ptrace debug engine: single-step + register view.
+5. ☐ Breakpoints + memory inspector; polish debugger UI.
+6. ☐ Blockly block editor + text⇄block toggle.
 
 ## Verification
 - **arm64 hello-world**: write→assemble→link→run; output in console; exit 0.
