@@ -32,7 +32,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.rockmary.armlab.engine.ArchMode
-import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -70,9 +69,7 @@ fun EditorScreen(vm: AsmViewModel = viewModel()) {
             )
 
             Button(
-                onClick = {
-                    vm.run(context.filesDir, File(context.applicationInfo.nativeLibraryDir))
-                },
+                onClick = { vm.run(context) },
                 enabled = !vm.isRunning,
                 modifier = Modifier.align(Alignment.End),
             ) {

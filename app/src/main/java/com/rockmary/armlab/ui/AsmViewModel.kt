@@ -1,5 +1,6 @@
 package com.rockmary.armlab.ui
 
+import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -10,7 +11,6 @@ import com.rockmary.armlab.engine.AsmEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 class AsmViewModel : ViewModel() {
 
@@ -36,13 +36,14 @@ class AsmViewModel : ViewModel() {
         arch = newArch
     }
 
-    fun run(filesDir: File, nativeLibDir: File) {
+    fun run(context: Context) {
         if (isRunning) return
         isRunning = true
         console = "Assembling ${arch.label}…\n"
+        val appContext = context.applicationContext
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
-                AsmEngine.assembleAndRun(source, arch, filesDir, nativeLibDir)
+                AsmEngine.assembleAndRun(appContext, source, arch)
             }
             console = buildString {
                 if (result.stdout.isNotEmpty()) append(result.stdout)

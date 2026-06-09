@@ -55,8 +55,12 @@ android {
             useLegacyPackaging = true
         }
     }
-    // externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt") } }
-    // ^ enabled once the NDK is installed and cpp sources exist (build step 1+).
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
 }
 
 dependencies {
