@@ -1,0 +1,137 @@
+# ARM Lab — Implementation Plan
+
+A native Android app to **assemble, link, and really execute** ARM assembly on the
+phone's own CPU, with a debugger-style UX and a visual block editor.
+
+## Goals
+
+- **Two architecture modes**
+  - **arm64 (AArch64)** — runs on virtually all phones.
+  - **arm32 (AArch32/ARMv7)** — *expected to fail on modern 64-bit-only SoCs*
+    (Pixel 7+/Tensor G2+, Snapdragon 8 Gen 2+, most 2023+ flagships). Acceptable.
+- **Two authoring modes**
+  - **Text** — manually typed assembly (primary, always available).
+  - **Visual blocks** — Scratch/Blockly-style: each instruction is a block with
+    operand slots; operands are "sub-boxes" (register / immediate / label / memory).
+    Blocks **generate assembly text one-way** (no asm→blocks parser) into the same
+    pipeline.
+- **Debugger-style execution** — step, breakpoints, live registers / memory /
+  console.
+
+## Non-negotiable constraints (why this is built the way it is)
+
+1. **Real execution, not emulation.** The output binary runs as a real userspace
+   process via `execve`.
+2. **`targetSdk` pinned to 28.** Android 10+ enforces W^X: an app targeting
+   API ≥ 29 cannot `execve()` a binary in its writable data dir (SELinux +
+   `noexec`). Targeting ≤ 28 keeps the lenient `untrusted_app_27` domain that still
+   allows it. This is the proven **Termux mechanism**.
+3. **Sideload-only.** Google Play requires targetSdk 34+, so this app cannot ship
+   on Play. Distributed as a sideloaded APK.
+4. arm32 requires a CPU that still implements AArch32 at EL0.
+
+## Architecture
+
+```
+Compose UI (Kotlin)
+  authoring: [ Text editor ]  ⇄  [ Block editor (Blockly WebView) ]──gen──▶ asm text
+  arch mode switch (arm32/arm64) • Run • debugger panel (regs/mem/console)
+        │  JNI
+        ▼
+Native bridge (C++, app/src/main/cpp)
+  ├─ pipeline: write prog.s → exec as → exec ld → produce static ELF
+  ├─ run mode: fork+exec, dup2 pipes → stream stdout/stderr to UI
+  └─ debug mode: fork; child PTRACE_TRACEME + execv; parent = tracer
+        │
+        ▼
+Bundled toolchain (Android-native binaries, shipped as lib*.so in jniLibs)
+  arm64-v8a/   libas64.so  libld.so
+  armeabi-v7a/ libas32.so  libld.so
+```
+
+### The permission story
+- **Toolchain binaries** ship in `jniLibs/<abi>/` named `lib*.so`; the installer
+  extracts them to `nativeLibraryDir` read-only **with exec permission** — exec-able
+  regardless of policy. Requires `useLegacyPackaging = true` +
+  `android:extractNativeLibs="true"`.
+- **Generated output binary** is created at runtime in `/data/data/<pkg>/files/`
+  and exec'd there — this is the part that needs the targetSdk-28 leniency.
+- **Static linking** (`ld -static`, entry `_start`, no libc) → self-contained ELF
+  issuing raw `svc #0` syscalls. "Hello world" = `write` + `exit`.
+
+### Compile pipeline (per run)
+1. Write editor text → `files/prog.s`.
+2. arm64: `libas64.so prog.s -o prog.o` → `libld.so -static -e _start prog.o -o prog`
+   arm32: `libas32.so prog.s -o prog.o` → `libld.so -static -e _start prog.o -o prog`
+   (One multi-target `ld` (`--enable-targets`); two `as` builds since `as` is
+   single-target.)
+3. `chmod 0700 prog`, then run or debug.
+
+### Run mode
+`fork()` + `dup2` stdout/stderr to pipes + `execv("files/prog")`; parent streams
+output to console; report exit code / signal. (Shared C++ path with debug mode.)
+
+### Debug mode (ptrace)
+- `fork()`; child `ptrace(PTRACE_TRACEME)` → `execv`; parent is tracer
+  (same uid + TRACEME satisfies Yama `ptrace_scope`).
+- Step: `PTRACE_SINGLESTEP`. Registers: `PTRACE_GETREGSET` / `NT_PRSTATUS`
+  (arm64: x0–x30/sp/pc/pstate; arm32: r0–r15/cpsr).
+- Breakpoints: patch `brk #0` (`0xD4200000`, arm64) / `bkpt` (arm32) via
+  `PTRACE_POKETEXT`, restore on hit. Memory: `/proc/<pid>/mem`.
+
+### Visual block editor (Blockly in WebView)
+- WebView hosting **locally-bundled Blockly** (offline) + JS bridge.
+- Custom **arch-aware** instruction blocks + operand sub-boxes (register dropdown
+  swaps x0–x30 ↔ r0–r15 with mode; immediate, label, memory `[reg,#off]`).
+- Blockly code generator → asm lines → same pipeline.
+- **Old-device handling:** pin a Blockly version compatible with the minSdk-24
+  Chromium; if WebView is too old, disable block mode with a message — text mode
+  and real exec never depend on the WebView.
+
+## Toolchain sourcing
+Extract prebuilt **Android-native binutils** (`as`, `ld`) for `aarch64` and `arm`
+from **Termux package repos** (`.deb` for `binutils`). Alternative: cross-build with
+the NDK. **License:** binutils is GPLv3 — bundle/offer source (see README).
+
+## Gradle / NDK setup (applied on top of the Android Studio scaffold)
+- `app/build.gradle.kts`: **`targetSdk = 28`** (compileSdk stays 36, minSdk 24);
+  `ndk { abiFilters += listOf("arm64-v8a","armeabi-v7a") }`;
+  `externalNativeBuild { cmake { path = "src/main/cpp/CMakeLists.txt" } }`;
+  `packaging { jniLibs { useLegacyPackaging = true } }`.
+- `AndroidManifest.xml`: `android:extractNativeLibs="true"` on `<application>`.
+
+## Layout (added under the scaffold)
+- `app/src/main/cpp/{native-bridge.cpp, ptrace_debugger.cpp, CMakeLists.txt}`
+- `app/src/main/jniLibs/{arm64-v8a,armeabi-v7a}/lib*.so` — toolchain
+- `app/src/main/assets/blockly/` — Blockly lib, `arm_blocks.js`,
+  `arm_generator.js`, `index.html`
+- `app/src/main/assets/examples/*.s`
+- Kotlin: `MainActivity`, `EditorScreen`, `BlockEditorScreen`, `DebuggerScreen`,
+  `AsmEngine.kt` (JNI), `BlocklyBridge.kt`, a ViewModel
+
+## Build order
+0. Docs: `PLAN.md`, `CLAUDE.md`, `README.md`. ✅
+1. Gradle/NDK config + skeleton UI (editor + Run + console), builds & installs.
+2. Bundle arm64 `as`+`ld`; JNI compile→exec pipeline; arm64 hello-world on device.
+3. arm32 toolchain + mode switch; graceful failure on 64-bit-only CPUs.
+4. ptrace debug engine: single-step + register view.
+5. Breakpoints + memory inspector; polish debugger UI.
+6. Blockly block editor + text⇄block toggle.
+
+## Verification
+- **arm64 hello-world**: write→assemble→link→run; output in console; exit 0.
+- **arm32 hello-world**: on a 32-bit-capable target; clean "AArch32 unsupported"
+  error on a 64-bit-only target.
+- **exec policy**: confirm exec from `files/` works on Android 10–14 (targetSdk 28).
+- **Debugger**: breakpoint, run-to-break, single-step, register change, memory read.
+- **Block editor**: blocks→asm matches text version & runs; arch-aware palette;
+  old-WebView fallback.
+- `./gradlew installDebug`; watch logcat for SELinux `avc: denied` (signals the
+  exec path regressed).
+
+## Key risks
+- Future Android tightening of the targetSdk-28 exec leniency (existential, same as
+  Termux).
+- Shrinking arm32 device availability (accepted).
+- GPL compliance for bundled binutils.
+- ptrace single-step quirks across vendor kernels.
