@@ -1,8 +1,14 @@
 # Third-party components
 
-ARM Lab bundles the following prebuilt native binaries (in
-`app/src/main/assets/toolchain/`). They were extracted from the **Termux** package
-repository (`https://packages.termux.dev/apt/termux-main`, `aarch64`) and are
+ARM Lab bundles the following prebuilt native binaries, in two architecture
+variants under `app/src/main/assets/toolchain/`:
+
+- `arm64/` — `aarch64` build (assembles/links AArch64; runs on any arm64 phone)
+- `arm32/` — `arm` build (assembles/links AArch32; 32-bit, runs only on CPUs that
+  still support AArch32)
+
+They were extracted from the **Termux** package repository
+(`https://packages.termux.dev/apt/termux-main`, `aarch64` and `arm`) and are
 redistributed under their respective licenses.
 
 | File(s) | Component | Version | License | Upstream |

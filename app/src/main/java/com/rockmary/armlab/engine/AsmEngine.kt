@@ -13,34 +13,52 @@ data class RunResult(
 )
 
 /**
- * Assemble -> link -> execute pipeline, using the bundled GNU binutils
- * (Termux build) shipped in assets and extracted to filesDir on first use.
+ * Assemble -> link -> execute pipeline, using bundled GNU binutils (Termux build)
+ * shipped in assets and extracted to filesDir on first use.
  *
  * Pipeline: source -> `as` -> prog.o -> `ld.bfd -static -e _start` -> prog ->
  * execve(prog). The linked program is a freestanding static ELF that issues raw
  * Linux syscalls, so it needs no libc or dynamic linker.
  *
- * arm32 is not yet bundled (Termux's native binutils targets aarch64 only); see
- * task #6.
+ * The arm32 toolchain is a 32-bit (armeabi-v7a) build: it runs on devices that
+ * still support AArch32, and is expected to fail to even exec on 64-bit-only CPUs
+ * — reported as a clear message rather than a crash.
  */
 object AsmEngine {
 
-    /** Bump when the bundled toolchain changes so stale copies are refreshed. */
-    private const val TOOLCHAIN_VERSION = "binutils-2.46.0-1"
+    private data class Toolchain(
+        val assetDir: String,
+        /** Bump when the bundled files change so stale copies are refreshed. */
+        val version: String,
+        val files: List<String>,
+    )
 
-    private val TOOLCHAIN_FILES = listOf(
-        "as", "ld.bfd",
-        "libbfd-2.46.0.so", "libopcodes-2.46.0.so", "libctf.so.0",
-        "libsframe.so.3", "libz.so.1", "libzstd.so.1",
+    private val TOOLCHAINS = mapOf(
+        ArchMode.ARM64 to Toolchain(
+            assetDir = "toolchain/arm64",
+            version = "binutils-2.46.0-arm64-1",
+            files = listOf(
+                "as", "ld.bfd",
+                "libbfd-2.46.0.so", "libopcodes-2.46.0.so", "libctf.so.0",
+                "libsframe.so.3", "libz.so.1", "libzstd.so.1",
+            ),
+        ),
+        ArchMode.ARM32 to Toolchain(
+            assetDir = "toolchain/arm32",
+            version = "binutils-2.46.0-arm32-1",
+            files = listOf(
+                "as", "ld.bfd",
+                "libbfd-2.46.0.so", "libctf.so.0",
+                "libsframe.so.3", "libz.so.1", "libzstd.so.1",
+            ),
+        ),
     )
 
     fun assembleAndRun(context: Context, source: String, arch: ArchMode): RunResult {
-        if (arch != ArchMode.ARM64) {
-            return RunResult(error = "arm32 toolchain is not bundled yet (coming next).")
-        }
+        val def = TOOLCHAINS[arch] ?: return RunResult(error = "Unsupported architecture: $arch")
         return try {
-            val tc = ensureToolchain(context)
-            val work = File(context.filesDir, "work").apply { mkdirs() }
+            val tc = ensureToolchain(context, def)
+            val work = File(context.filesDir, "work/${arch.name.lowercase()}").apply { mkdirs() }
             val src = File(work, "prog.s").apply { writeText(source) }
             val obj = File(work, "prog.o").apply { delete() }
             val out = File(work, "prog").apply { delete() }
@@ -53,7 +71,7 @@ object AsmEngine {
                     work.absolutePath, env,
                 )
             )
-            if (asm.exitCode != 0) return stageError("Assembler (as)", asm)
+            if (asm.exitCode != 0) return stageError("Assembler (as)", asm, arch)
 
             val link = parse(
                 NativeBridge.runProcess(
@@ -62,7 +80,7 @@ object AsmEngine {
                     work.absolutePath, env,
                 )
             )
-            if (link.exitCode != 0) return stageError("Linker (ld)", link)
+            if (link.exitCode != 0) return stageError("Linker (ld)", link, arch)
 
             out.setExecutable(true, /* ownerOnly = */ true)
             parse(NativeBridge.runProcess(out.absolutePath, emptyArray(), work.absolutePath, emptyArray()))
@@ -71,33 +89,43 @@ object AsmEngine {
         }
     }
 
-    /** Extracts the toolchain to filesDir/toolchain/arm64 once per [TOOLCHAIN_VERSION]. */
-    private fun ensureToolchain(context: Context): File {
-        val dir = File(context.filesDir, "toolchain/arm64")
+    /** Extracts the toolchain to filesDir/<assetDir> once per [Toolchain.version]. */
+    private fun ensureToolchain(context: Context, def: Toolchain): File {
+        val dir = File(context.filesDir, def.assetDir)
         val stamp = File(dir, ".version")
-        if (stamp.takeIf { it.exists() }?.readText() != TOOLCHAIN_VERSION) {
+        if (stamp.takeIf { it.exists() }?.readText() != def.version) {
             dir.deleteRecursively()
             dir.mkdirs()
-            for (name in TOOLCHAIN_FILES) {
-                context.assets.open("toolchain/arm64/$name").use { input ->
+            for (name in def.files) {
+                context.assets.open("${def.assetDir}/$name").use { input ->
                     File(dir, name).outputStream().use { input.copyTo(it) }
                 }
             }
-            stamp.writeText(TOOLCHAIN_VERSION)
+            stamp.writeText(def.version)
         }
         File(dir, "as").setExecutable(true, true)
         File(dir, "ld.bfd").setExecutable(true, true)
         return dir
     }
 
-    private fun stageError(stage: String, r: RunResult): RunResult = RunResult(
-        error = buildString {
-            append(stage).append(" failed")
-            r.exitCode?.let { append(" (exit ").append(it).append(')') }
-            val detail = listOf(r.stdout, r.error ?: "").joinToString("\n").trim()
-            if (detail.isNotEmpty()) append(":\n").append(detail)
-        }
-    )
+    private fun stageError(stage: String, r: RunResult, arch: ArchMode): RunResult {
+        // A failure to even launch the 32-bit toolchain almost always means the CPU
+        // is 64-bit-only (no AArch32 support) — surface that rather than a raw error.
+        val cpuHint = arch == ArchMode.ARM32 &&
+            (r.exitCode == null || r.exitCode == 127 || r.error?.contains("execv") == true)
+        return RunResult(
+            error = buildString {
+                if (cpuHint) {
+                    append("This device's CPU appears to be 64-bit-only and cannot run ")
+                    append("32-bit (AArch32) code. Try ARM64 mode.\n\n")
+                }
+                append(stage).append(" failed")
+                r.exitCode?.let { append(" (exit ").append(it).append(')') }
+                val detail = listOf(r.stdout, r.error ?: "").joinToString("\n").trim()
+                if (detail.isNotEmpty()) append(":\n").append(detail)
+            }
+        )
+    }
 
     /** Splits the native "header\noutput" payload into a [RunResult]. */
     private fun parse(raw: String): RunResult {
