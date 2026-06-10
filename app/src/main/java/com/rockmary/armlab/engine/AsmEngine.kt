@@ -54,8 +54,28 @@ object AsmEngine {
         ),
     )
 
-    fun assembleAndRun(context: Context, source: String, arch: ArchMode): RunResult {
-        val def = TOOLCHAINS[arch] ?: return RunResult(error = "Unsupported architecture: $arch")
+    /** An assemble/link failure, with the user-facing message from [stageError]. */
+    class AsmError(message: String) : Exception(message)
+
+    fun assembleAndRun(context: Context, source: String, arch: ArchMode): RunResult =
+        assemble(context, source, arch).fold(
+            onSuccess = { prog ->
+                parse(
+                    NativeBridge.runProcess(
+                        prog.absolutePath, emptyArray(), prog.parentFile!!.absolutePath, emptyArray(),
+                    )
+                )
+            },
+            onFailure = { RunResult(error = it.message) },
+        )
+
+    /**
+     * Assemble + link only; returns the linked static ELF (`work/<arch>/prog`),
+     * already marked executable. Used by both [assembleAndRun] and the debugger.
+     */
+    fun assemble(context: Context, source: String, arch: ArchMode): Result<File> {
+        val def = TOOLCHAINS[arch]
+            ?: return Result.failure(AsmError("Unsupported architecture: $arch"))
         return try {
             val tc = ensureToolchain(context, def)
             val work = File(context.filesDir, "work/${arch.name.lowercase()}").apply { mkdirs() }
@@ -71,7 +91,7 @@ object AsmEngine {
                     work.absolutePath, env,
                 )
             )
-            if (asm.exitCode != 0) return stageError("Assembler (as)", asm, arch)
+            if (asm.exitCode != 0) return failure("Assembler (as)", asm, arch)
 
             val link = parse(
                 NativeBridge.runProcess(
@@ -80,14 +100,17 @@ object AsmEngine {
                     work.absolutePath, env,
                 )
             )
-            if (link.exitCode != 0) return stageError("Linker (ld)", link, arch)
+            if (link.exitCode != 0) return failure("Linker (ld)", link, arch)
 
             out.setExecutable(true, /* ownerOnly = */ true)
-            parse(NativeBridge.runProcess(out.absolutePath, emptyArray(), work.absolutePath, emptyArray()))
+            Result.success(out)
         } catch (t: Throwable) {
-            RunResult(error = "pipeline failed: ${t.message}")
+            Result.failure(AsmError("pipeline failed: ${t.message}"))
         }
     }
+
+    private fun failure(stage: String, r: RunResult, arch: ArchMode): Result<File> =
+        Result.failure(AsmError(stageError(stage, r, arch).error ?: "$stage failed"))
 
     /** Extracts the toolchain to filesDir/<assetDir> once per [Toolchain.version]. */
     private fun ensureToolchain(context: Context, def: Toolchain): File {

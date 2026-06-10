@@ -2,6 +2,7 @@ package com.rockmary.armlab.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -16,6 +17,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
@@ -35,7 +37,10 @@ import com.rockmary.armlab.engine.ArchMode
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun EditorScreen(vm: AsmViewModel = viewModel()) {
+fun EditorScreen(
+    vm: AsmViewModel = viewModel(),
+    onDebug: (source: String, arch: ArchMode) -> Unit = { _, _ -> },
+) {
     val context = LocalContext.current
     Scaffold(
         topBar = { TopAppBar(title = { Text("ARM Lab") }) },
@@ -68,16 +73,26 @@ fun EditorScreen(vm: AsmViewModel = viewModel()) {
                 label = { Text("Assembly") },
             )
 
-            Button(
-                onClick = { vm.run(context) },
-                enabled = !vm.isRunning,
+            Row(
                 modifier = Modifier.align(Alignment.End),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (vm.isRunning) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(8.dp))
+                OutlinedButton(
+                    onClick = { onDebug(vm.source, vm.arch) },
+                    enabled = !vm.isRunning,
+                ) {
+                    Text("Debug")
                 }
-                Text("Run")
+                Button(
+                    onClick = { vm.run(context) },
+                    enabled = !vm.isRunning,
+                ) {
+                    if (vm.isRunning) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text("Run")
+                }
             }
 
             Text("Output", style = MaterialTheme.typography.labelMedium)

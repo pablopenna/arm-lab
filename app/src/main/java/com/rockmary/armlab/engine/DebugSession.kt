@@ -1,0 +1,143 @@
+package com.rockmary.armlab.engine
+
+import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import kotlin.coroutines.coroutineContext
+
+/**
+ * One live ptrace debug session over an assembled program.
+ *
+ * Ptrace only accepts requests from the thread that forked the tracee, and
+ * Dispatchers.IO hops threads — so each session owns a dedicated
+ * single-threaded executor ("armlab-tracer") and funnels every native call
+ * through it. This class is the sole caller of [DebugBridge].
+ */
+class DebugSession private constructor(
+    private val tracerExecutor: ExecutorService,
+    private val tracerDispatcher: CoroutineDispatcher,
+    handle: Long,
+    /** State of the initial entry-point stop (pc = _start). */
+    val initialState: DebugState,
+) {
+    @Volatile
+    private var handle: Long = handle
+
+    /** Execute one instruction; returns the resulting stop/exit state. */
+    suspend fun step(): DebugState = op { DebugBridge.debugStep(it) }
+
+    /** Run until the program stops or ends (continue-to-end for now). */
+    suspend fun continueToEnd(): DebugState = op { DebugBridge.debugResume(it) }
+
+    /**
+     * Tear down: SIGKILL the tracee (breaks a continue blocked in the tracer
+     * thread), free the native session, retire the thread. Idempotent; safe
+     * from any thread, so callable from ViewModel.onCleared().
+     */
+    fun destroy() {
+        val h = synchronized(this) { handle.also { handle = 0 } }
+        if (h == 0L) return
+        DebugBridge.debugInterrupt(h)
+        tracerExecutor.execute { DebugBridge.debugStop(h) }
+        tracerExecutor.shutdown()
+    }
+
+    private suspend fun op(call: (Long) -> String): DebugState {
+        if (handle == 0L) return DESTROYED
+        return try {
+            withContext(tracerDispatcher) {
+                // Re-read under the tracer thread: destroy() zeroes the handle
+                // before queueing the native free, and the executor is single-
+                // threaded, so a non-zero handle here is still valid.
+                val h = handle
+                if (h == 0L) DESTROYED else parseFrame(call(h))
+            }
+        } catch (e: CancellationException) {
+            coroutineContext.ensureActive() // rethrows if the caller was cancelled
+            DESTROYED                       // else: dispatcher closed under us
+        }
+    }
+
+    companion object {
+        private val DESTROYED = DebugState(DebugStatus.ERROR, message = "session destroyed")
+
+        /**
+         * Assemble + link [source], then launch it under ptrace, stopped at
+         * `_start`. Fails on assembler/linker errors or non-ARM64 [arch];
+         * an exec that dies instantly still succeeds, with the exit reported
+         * in [DebugSession.initialState].
+         */
+        suspend fun start(context: Context, source: String, arch: ArchMode): Result<DebugSession> {
+            if (arch != ArchMode.ARM64) {
+                return Result.failure(
+                    UnsupportedOperationException(
+                        "Debugging is not yet supported for ${arch.label}. Switch to ARM64."
+                    )
+                )
+            }
+            val prog = withContext(Dispatchers.IO) { AsmEngine.assemble(context, source, arch) }
+                .getOrElse { return Result.failure(it) }
+
+            val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "armlab-tracer") }
+            val dispatcher = executor.asCoroutineDispatcher()
+            val (handle, initial) = withContext(dispatcher) {
+                val h = DebugBridge.debugStart(
+                    prog.absolutePath, emptyArray(), prog.parentFile!!.absolutePath, emptyArray(),
+                )
+                h to if (h == 0L) {
+                    DebugState(DebugStatus.ERROR, message = "debugging requires an ARM64 device")
+                } else {
+                    parseFrame(DebugBridge.debugStatus(h))
+                }
+            }
+            if (handle == 0L || initial.status == DebugStatus.ERROR) {
+                if (handle != 0L) executor.execute { DebugBridge.debugStop(handle) }
+                executor.shutdown()
+                return Result.failure(
+                    IllegalStateException(initial.message ?: "failed to start debug session")
+                )
+            }
+            return Result.success(DebugSession(executor, dispatcher, handle, initial))
+        }
+
+        /** Parses one native protocol frame (see [DebugBridge]) into a [DebugState]. */
+        private fun parseFrame(raw: String): DebugState {
+            var rest = raw
+            fun takeLine(): String {
+                val nl = rest.indexOf('\n')
+                return if (nl >= 0) rest.substring(0, nl).also { rest = rest.substring(nl + 1) }
+                else rest.also { rest = "" }
+            }
+
+            val header = takeLine()
+            var regs: Registers? = null
+            if (rest.startsWith("REGS ")) {
+                val values = takeLine().removePrefix("REGS ").trim()
+                    .split(' ')
+                    .mapNotNull { it.toULongOrNull(16)?.toLong() }
+                if (values.size == Registers.COUNT) regs = Registers(values.toLongArray())
+            }
+            val out = if (rest.startsWith("OUT\n")) rest.substring(4) else ""
+
+            val parts = header.split(' ', limit = 2)
+            val arg = parts.getOrNull(1)
+            return when (parts.firstOrNull()) {
+                "stopped" -> DebugState(DebugStatus.STOPPED, arg?.toIntOrNull() ?: 0, regs, out)
+                "signalled" -> DebugState(DebugStatus.SIGNALLED, arg?.toIntOrNull() ?: 0, regs, out)
+                "exited" -> DebugState(DebugStatus.EXITED, arg?.toIntOrNull() ?: 0, outputDelta = out)
+                "killed" -> DebugState(DebugStatus.KILLED, arg?.toIntOrNull() ?: 0, outputDelta = out)
+                else -> DebugState(
+                    DebugStatus.ERROR,
+                    outputDelta = out,
+                    message = header.removePrefix("error ").ifEmpty { "unknown debugger reply" },
+                )
+            }
+        }
+    }
+}

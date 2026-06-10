@@ -101,7 +101,7 @@ the NDK. **License:** binutils is GPLv3 — bundle/offer source (see README).
 - `AndroidManifest.xml`: `android:extractNativeLibs="true"` on `<application>`.
 
 ## Layout (added under the scaffold)
-- `app/src/main/cpp/{native-bridge.cpp, CMakeLists.txt}` (ptrace_debugger.cpp: TODO)
+- `app/src/main/cpp/{native-bridge.cpp, ptrace_debugger.cpp, CMakeLists.txt}`
 - `app/src/main/assets/toolchain/{arm64,arm32}/` — bundled binutils (as, ld.bfd +
   dependency .so). *Note:* shipped as **assets** (not jniLibs) because deps like
   `libz.so.1`/`libctf.so.0` don't match jniLibs' `*.so` rule; extracted to
@@ -109,11 +109,11 @@ the NDK. **License:** binutils is GPLv3 — bundle/offer source (see README).
 - `app/src/main/assets/smoke/hello_arm64` — known-good static ELF fixture.
 - `app/src/main/assets/blockly/` — Blockly lib, `arm_blocks.js`,
   `arm_generator.js`, `index.html` (TODO)
-- Kotlin: `MainActivity`, `EditorScreen`, `AsmViewModel`, `engine/{AsmEngine,
-  NativeBridge,ArchMode}`. TODO: `BlockEditorScreen`, `DebuggerScreen`,
-  `BlocklyBridge`.
+- Kotlin: `MainActivity`, `EditorScreen`, `AsmViewModel`, `DebuggerScreen`,
+  `DebugViewModel`, `engine/{AsmEngine,NativeBridge,ArchMode,DebugBridge,
+  DebugSession,DebugState}`. TODO: `BlockEditorScreen`, `BlocklyBridge`.
 
-## Build order / status (updated 2026-06-09)
+## Build order / status (updated 2026-06-10)
 0. ✅ Docs: `PLAN.md`, `CLAUDE.md`, `README.md`.
 1. ✅ Gradle/NDK config (targetSdk 28, ABIs, CMake) + skeleton UI (editor + arch
    toggle + Run + console). Builds & installs.
@@ -122,8 +122,16 @@ the NDK. **License:** binutils is GPLv3 — bundle/offer source (see README).
    SELinux `avc: granted` for exec + dlopen from filesDir, no denials.
 3. ✅ arm32 toolchain (32-bit Termux build) + arch-generic engine + graceful
    64-bit-only handling. **Verified on device**: "Hello, ARM32", exit 0.
-4. ⏭️ **NEXT** — ptrace debug engine: single-step + register view.
-5. ☐ Breakpoints + memory inspector; polish debugger UI.
+4. ✅ ptrace debug engine (ARM64 only): start-under-trace stopped at `_start`,
+   single-step, continue-to-end, stop/kill, register view (x0–x30/sp/pc/pstate)
+   with changed-register highlight, tracee output streamed to console.
+   **Verified on device** (Zebra TC51, Android 8.1, arm64): pc advances exactly
+   one instruction per step (no vendor runaway-step bug), output appears after
+   stepping over the write `svc`, `exited 0` after the exit `svc` with controls
+   disabled, no orphaned tracees, no `avc: denied`. ARM32 shows a clean
+   "not yet supported" screen (no PTRACE_SINGLESTEP on arm32 kernels — software
+   stepping is deferred). Still to re-verify on the Redmi Note 8T (Android 11).
+5. ⏭️ **NEXT** — Breakpoints + memory inspector; polish debugger UI.
 6. ☐ Blockly block editor + text⇄block toggle.
 
 ## Verification

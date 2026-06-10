@@ -6,7 +6,7 @@ ARM assembly on the device's own CPU, with a debugger (step / breakpoints /
 registers / memory) and two authoring modes (typed text + Blockly visual blocks).
 See `PLAN.md` for the full plan and live build-order status.
 
-## Current status (updated 2026-06-09) — where we left off
+## Current status (updated 2026-06-10) — where we left off
 **Working & verified on device (Redmi Note 8T, Android 11, arm64 + arm32-capable):**
 - Skeleton Compose UI: arch toggle (ARM64/ARM32), code editor, Run, console.
 - Real end-to-end pipeline for **both ARM64 and ARM32**: editor source → `as` →
@@ -16,9 +16,22 @@ See `PLAN.md` for the full plan and live build-order status.
   is confirmed on real hardware.
 - Toolchain = GNU binutils 2.46.0 (Termux build) bundled in assets, per arch.
 
-**Next up (task #4 in PLAN build order):** the **ptrace debug engine** —
-`ptrace_debugger.cpp`, single-step + register view, wired to a debugger screen.
-Then breakpoints + memory inspector, then the Blockly block editor.
+**ptrace debug engine (task #4) DONE — verified on a Zebra TC51 (Android 8.1,
+arm64; the Redmi wasn't plugged in that day):** Debug button → assemble+link →
+launch under ptrace stopped at `_start`; Step / Continue / Stop; register grid
+(x0–x30, sp, pc, pstate) with changed-register highlight; tracee output streams
+to the console. Step advanced exactly one instruction per tap (no vendor
+runaway-step bug on that kernel); stepping over the exit `svc` reports
+"Exited with code 0" with controls disabled; no orphaned tracees; no
+`avc: denied`. **ARM64 only:** arm32 kernels have no `PTRACE_SINGLESTEP`
+(returns EIO; GDB does software stepping instead) — ARM32 shows a clean
+"not yet supported" screen by design. Re-verify on the Redmi when available
+(vendor-kernel step quirks are per-device).
+
+**Next up (task #5 in PLAN build order):** breakpoints (`brk #0` patching via
+`PTRACE_POKETEXT`) + memory inspector (`/proc/<pid>/mem`) + debugger UI polish.
+The wire protocol & session design already reserve slots for both (a
+`breakpoint <addr>` status line, a `MEM` frame section).
 
 **Git:** work is on `master` (the user pushes themselves — do NOT push unless
 asked). Commits so far cover scaffold→config→skeleton→exec-validation→arm64→arm32.
@@ -45,18 +58,22 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
 
 ## Where things live
 - `app/src/main/java/com/rockmary/armlab/`
-  - `MainActivity.kt`, `ui/EditorScreen.kt`, `ui/AsmViewModel.kt`
+  - `MainActivity.kt` (Editor⇄Debugger screen switch via plain state, no nav lib),
+    `ui/EditorScreen.kt`, `ui/AsmViewModel.kt`, `ui/DebuggerScreen.kt`,
+    `ui/DebugViewModel.kt`
   - `engine/ArchMode.kt` (ARM64/ARM32 + seeded examples),
-    `engine/AsmEngine.kt` (the pipeline, arch-generic via a `Toolchain` table),
-    `engine/NativeBridge.kt` (JNI decl).
-- `app/src/main/cpp/` — `native-bridge.cpp` (`runProcess`) + `CMakeLists.txt`.
-  **`ptrace_debugger.cpp` does not exist yet** — that's the next task.
+    `engine/AsmEngine.kt` (the pipeline; `assemble()` = as+ld only, shared by
+    Run and Debug), `engine/NativeBridge.kt` (JNI decl),
+    `engine/DebugBridge.kt` (debugger JNI decls), `engine/DebugSession.kt`
+    (session wrapper — owns the pinned tracer thread), `engine/DebugState.kt`.
+- `app/src/main/cpp/` — `native-bridge.cpp` (`runProcess`),
+  `ptrace_debugger.cpp` (debug engine) + `CMakeLists.txt`.
 - `app/src/main/assets/toolchain/{arm64,arm32}/` — bundled `as`, `ld.bfd` + their
   dependency `.so` (libbfd, libctf, libsframe, libz, libzstd; arm64 also libopcodes).
 - `app/src/main/assets/smoke/hello_arm64` — known-good static ELF fixture (no longer
   on the run path; kept for exec-path regression testing). Built by
   `tools/smoke/build.sh` with NDK clang.
-- TODO dirs (not created yet): `assets/blockly/`, a debugger screen.
+- TODO dirs (not created yet): `assets/blockly/`.
 
 ## Key mechanics to remember
 - **Toolchain delivery (IMPORTANT — not the jniLibs approach):** the bundled `as`/`ld`
@@ -73,10 +90,19 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
   Returns `"exit N|signal N|error msg\n<output>"`, parsed by `AsmEngine.parse`.
 - **Static link** (`ld -static -e _start`, no libc) → bare ELF doing raw `svc #0`
   syscalls. Hello-world = `write`(fd 1) + `exit`.
-- **Debugger (TODO)** = ptrace in C++: `fork` → child `PTRACE_TRACEME` + `execv`;
-  parent steps via `PTRACE_SINGLESTEP`, reads regs via `PTRACE_GETREGSET`/
-  `NT_PRSTATUS`, breakpoints via `brk`/`bkpt` patching with `PTRACE_POKETEXT`, memory
-  via `/proc/<pid>/mem`.
+- **Debugger** (`ptrace_debugger.cpp`, ARM64 only — `#ifdef __aarch64__`, armeabi-v7a
+  gets stubs): `fork` → child `PR_SET_PDEATHSIG` + `PTRACE_TRACEME` + `execv`; parent
+  sets `PTRACE_O_EXITKILL`, steps via `PTRACE_SINGLESTEP`, reads regs via
+  `PTRACE_GETREGSET`/`NT_PRSTATUS`. Replies are text frames:
+  `stopped|signalled|exited|killed|error` line + `REGS <34 hex>` + `OUT\n<bytes>`,
+  parsed by `DebugSession.parseFrame`. Output pipe is `O_NONBLOCK` and drained in a
+  `waitpid(WNOHANG)`+`poll` loop (`waitAndDrain`) to avoid full-pipe deadlock.
+  **ptrace thread affinity**: all requests must come from the forking thread, so
+  `DebugSession` (Kotlin) funnels every call through a per-session single-threaded
+  executor ("armlab-tracer") — never call `DebugBridge` directly. `debugInterrupt`
+  (SIGKILL, any-thread-safe) breaks a continue blocked in `waitAndDrain`.
+  TODO task #5: breakpoints via `brk #0` + `PTRACE_POKETEXT`, memory via
+  `/proc/<pid>/mem` — protocol has slots reserved.
 
 ## Build / install / test
 - Build + install debug: `./gradlew installDebug`
@@ -94,6 +120,11 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
 - **`screencap` often returns a black PNG on the first try** on this device; a second
   capture usually works.
 - Inspect the app sandbox: `adb shell run-as com.rockmary.armlab ls -l files/...`.
+- **Alternate test device: Zebra TC51** (Android 8.1, arm64-v8a + arm32). Unlike the
+  Redmi it **does allow `adb shell input tap`**, so the UI can be driven remotely —
+  used for the task-#4 debugger verification. Screen often starts dozing: wake with
+  `input keyevent 26` + `wm dismiss-keyguard` before screencap. Debugger logs are
+  under logcat tag `armlab-dbg`.
 
 ## Sourcing more Termux binaries (how the toolchain was obtained)
 Index: `curl -fsSL https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-<aarch64|arm>/Packages.gz`.
