@@ -10,6 +10,8 @@ import com.rockmary.armlab.engine.ArchMode
 import com.rockmary.armlab.engine.DebugSession
 import com.rockmary.armlab.engine.DebugState
 import com.rockmary.armlab.engine.DebugStatus
+import com.rockmary.armlab.engine.LineMap
+import com.rockmary.armlab.engine.MemSnapshot
 import com.rockmary.armlab.engine.Registers
 import kotlinx.coroutines.launch
 
@@ -47,8 +49,33 @@ class DebugViewModel : ViewModel() {
     var unsupported by mutableStateOf<String?>(null)
         private set
 
+    /** The debugged program's source, split into lines for the source pane. */
+    var sourceLines by mutableStateOf<List<String>>(emptyList())
+        private set
+
+    /** 1-based source lines with an active breakpoint. */
+    var breakpoints by mutableStateOf<Set<Int>>(emptySet())
+        private set
+
+    /** 1-based source line the pc is on at the current stop, if known. */
+    var currentLine by mutableStateOf<Int?>(null)
+        private set
+
+    /** Memory-inspector address input (hex, or the shortcuts "sp"/"pc"). */
+    var memInput by mutableStateOf("sp")
+
+    /** Last memory read; auto-refreshes on every stop while a watch is set. */
+    var memory by mutableStateOf<MemSnapshot?>(null)
+        private set
+    var memError by mutableStateOf<String?>(null)
+        private set
+
     private var session: DebugSession? = null
+    private var lineMap by mutableStateOf(LineMap.EMPTY)
     private var stepCount = 0
+
+    /** True when [line] holds an instruction a breakpoint can be set on. */
+    fun lineHasAddr(line: Int): Boolean = lineMap.addrForLine(line) != null
 
     /** Assembles [source] and launches it under ptrace, stopped at `_start`. */
     fun start(context: Context, source: String, arch: ArchMode) {
@@ -62,6 +89,12 @@ class DebugViewModel : ViewModel() {
         stepSupported = true
         stepNote = null
         unsupported = null
+        sourceLines = source.lines()
+        breakpoints = emptySet()
+        currentLine = null
+        lineMap = LineMap.EMPTY
+        memory = null
+        memError = null
         statusText = "Assembling…"
         isBusy = true
         val appContext = context.applicationContext
@@ -69,6 +102,7 @@ class DebugViewModel : ViewModel() {
             DebugSession.start(appContext, source, arch).fold(
                 onSuccess = { s ->
                     session = s
+                    lineMap = s.lineMap
                     apply(s.initialState)
                 },
                 onFailure = { e ->
@@ -93,8 +127,54 @@ class DebugViewModel : ViewModel() {
         doOp { it.step() }
     }
 
-    /** Run until the program stops or ends. */
+    /** Run until the next breakpoint/signal or the end of the program. */
     fun continueToEnd() = doOp { it.continueToEnd() }
+
+    /** Set/remove a breakpoint on a tapped 1-based source [line]. */
+    fun toggleBreakpoint(line: Int) {
+        val s = session ?: return
+        val addr = lineMap.addrForLine(line) ?: return
+        if (isBusy || !isStopped) return // ptrace pokes need a stopped tracee
+        isBusy = true
+        viewModelScope.launch {
+            val removing = line in breakpoints
+            val err = if (removing) s.clearBreakpoint(addr) else s.setBreakpoint(addr)
+            if (err == null) {
+                breakpoints = if (removing) breakpoints - line else breakpoints + line
+            } else {
+                statusText = "Breakpoint failed: $err"
+            }
+            isBusy = false
+        }
+    }
+
+    /** Read [memInput] as an address (hex or "sp"/"pc") and watch 128 bytes there. */
+    fun readMemory() {
+        val s = session ?: return
+        if (isBusy || !isStopped) return
+        val addr = parseAddr(memInput.trim()) ?: run {
+            memError = "Bad address: \"${memInput.trim()}\" (hex, sp or pc)"
+            return
+        }
+        isBusy = true
+        viewModelScope.launch {
+            val state = s.watchMemory(addr, 128)
+            // Consume only the memory part: this frame is a re-read of the same
+            // stop, not a new one (don't touch step count or reg highlights).
+            if (state.memory != null) {
+                memory = state.memory
+                memError = null
+            } else {
+                memError = state.message ?: "memory read failed"
+            }
+            isBusy = false
+        }
+    }
+
+    private fun parseAddr(text: String): Long? = when (text.lowercase()) {
+        "sp", "pc" -> regs?.byName(text.lowercase())
+        else -> text.lowercase().removePrefix("0x").toULongOrNull(16)?.toLong()
+    }
 
     /** Kill the tracee and end the session. Safe to call at any time. */
     fun stop(quiet: Boolean = false) {
@@ -104,6 +184,7 @@ class DebugViewModel : ViewModel() {
         if (!quiet) {
             statusText = "Session stopped"
             isStopped = false
+            currentLine = null
         }
     }
 
@@ -131,9 +212,19 @@ class DebugViewModel : ViewModel() {
             } ?: emptySet()
             regs = new
         }
+        state.memory?.let { memory = it }
+        currentLine = when (state.status) {
+            DebugStatus.STOPPED, DebugStatus.SIGNALLED, DebugStatus.STEP_UNSUPPORTED ->
+                state.regs?.byName("pc")?.let { lineMap.lineForAddr(it) } ?: currentLine
+            else -> null
+        }
         when (state.status) {
             DebugStatus.STOPPED -> {
-                statusText = "Stopped @ ${hex(state.regs?.byName("pc"))} (step $stepCount)"
+                statusText = if (state.breakpointHit != null) {
+                    "Breakpoint @ ${hex(state.breakpointHit)}"
+                } else {
+                    "Stopped @ ${hex(state.regs?.byName("pc"))} (step $stepCount)"
+                }
                 stepCount++
                 isStopped = true
             }

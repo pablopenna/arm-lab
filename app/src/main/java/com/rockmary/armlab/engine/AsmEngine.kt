@@ -3,6 +3,9 @@ package com.rockmary.armlab.engine
 import android.content.Context
 import java.io.File
 
+/** A successfully assembled program: the linked ELF plus its line⇄address map. */
+data class AsmOutput(val prog: File, val lineMap: LineMap)
+
 /** Outcome of assembling, linking and running a program. */
 data class RunResult(
     val stdout: String = "",
@@ -59,7 +62,7 @@ object AsmEngine {
 
     fun assembleAndRun(context: Context, source: String, arch: ArchMode): RunResult =
         assemble(context, source, arch).fold(
-            onSuccess = { prog ->
+            onSuccess = { (prog, _) ->
                 parse(
                     NativeBridge.runProcess(
                         prog.absolutePath, emptyArray(), prog.parentFile!!.absolutePath, emptyArray(),
@@ -70,10 +73,12 @@ object AsmEngine {
         )
 
     /**
-     * Assemble + link only; returns the linked static ELF (`work/<arch>/prog`),
-     * already marked executable. Used by both [assembleAndRun] and the debugger.
+     * Assemble + link only; returns the linked static ELF (`work/<arch>/prog`,
+     * already marked executable) plus the source-line⇄address map built from
+     * the `as` listing and `ld` map files. Used by both [assembleAndRun] and
+     * the debugger.
      */
-    fun assemble(context: Context, source: String, arch: ArchMode): Result<File> {
+    fun assemble(context: Context, source: String, arch: ArchMode): Result<AsmOutput> {
         val def = TOOLCHAINS[arch]
             ?: return Result.failure(AsmError("Unsupported architecture: $arch"))
         return try {
@@ -82,12 +87,14 @@ object AsmEngine {
             val src = File(work, "prog.s").apply { writeText(source) }
             val obj = File(work, "prog.o").apply { delete() }
             val out = File(work, "prog").apply { delete() }
+            val lst = File(work, "prog.lst").apply { delete() }
+            val map = File(work, "prog.map").apply { delete() }
             val env = arrayOf("LD_LIBRARY_PATH=${tc.absolutePath}")
 
             val asm = parse(
                 NativeBridge.runProcess(
                     File(tc, "as").absolutePath,
-                    arrayOf(src.absolutePath, "-o", obj.absolutePath),
+                    arrayOf("-aln=${lst.absolutePath}", src.absolutePath, "-o", obj.absolutePath),
                     work.absolutePath, env,
                 )
             )
@@ -96,20 +103,23 @@ object AsmEngine {
             val link = parse(
                 NativeBridge.runProcess(
                     File(tc, "ld.bfd").absolutePath,
-                    arrayOf("-static", "-e", "_start", obj.absolutePath, "-o", out.absolutePath),
+                    arrayOf(
+                        "-static", "-e", "_start", "-Map=${map.absolutePath}",
+                        obj.absolutePath, "-o", out.absolutePath,
+                    ),
                     work.absolutePath, env,
                 )
             )
             if (link.exitCode != 0) return failure("Linker (ld)", link, arch)
 
             out.setExecutable(true, /* ownerOnly = */ true)
-            Result.success(out)
+            Result.success(AsmOutput(out, LineMap.parse(lst, map)))
         } catch (t: Throwable) {
             Result.failure(AsmError("pipeline failed: ${t.message}"))
         }
     }
 
-    private fun failure(stage: String, r: RunResult, arch: ArchMode): Result<File> =
+    private fun failure(stage: String, r: RunResult, arch: ArchMode): Result<AsmOutput> =
         Result.failure(AsmError(stageError(stage, r, arch).error ?: "$stage failed"))
 
     /** Extracts the toolchain to filesDir/<assetDir> once per [Toolchain.version]. */

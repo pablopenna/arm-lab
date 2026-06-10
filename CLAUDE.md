@@ -32,10 +32,27 @@ a note) and keeps Continue. Decision recorded in
 `docs/adrs/0001-arm32-debugging-hardware-single-step.md`. Re-verify on the Redmi
 when available (step behaviour can be per-device).
 
-**Next up (task #5 in PLAN build order):** breakpoints (`brk #0` patching via
-`PTRACE_POKETEXT`) + memory inspector (`/proc/<pid>/mem`) + debugger UI polish.
-The wire protocol & session design already reserve slots for both (a
-`breakpoint <addr>` status line, a `MEM` frame section).
+**Breakpoints + memory inspector + debugger UI (task #5) DONE for BOTH arches —
+verified on the Zebra TC51 same day:** the debugger now shows a tappable source
+pane (tap an instruction line → red ● breakpoint; pc line highlighted ▶ with
+auto-scroll) above the controls, and Registers / Memory / Console live in tabs.
+Tap-line breakpoints need a line⇄address map: `as` now runs with `-aln=prog.lst`
+and `ld.bfd` with `-Map=prog.map`, parsed by `engine/LineMap.kt` (unit-tested in
+`LineMapTest` against a real listing; static non-PIE ⇒ link addr == runtime
+addr; only `.text` instruction lines map — labels/directives/data don't).
+Memory inspector = a *watch* (≤256 bytes via `pread` of `/proc/<pid>/mem`):
+every stop frame carries a `MEM` section so the hex/ASCII dump refreshes per
+step; the address input takes hex or `sp`/`pc`. Verified end-to-end on both
+arches: bp hit ("Breakpoint @ addr", correct regs), Step executes the restored
+original instruction and re-arms the trap, toggle-off really unpatches
+(Continue runs to exit), msg string readable in the dump, exit 0, no
+`avc: denied`, no orphaned tracees; Run path regression OK with the new flags.
+Still to re-verify on the Redmi Note 8T (tasks #4 and #5).
+
+**Next up (task #6 in PLAN build order):** Blockly visual block editor —
+locally-bundled Blockly in a WebView, arch-aware instruction blocks, one-way
+blocks→asm generation into the same pipeline, text⇄block toggle, graceful
+disable on too-old WebViews (never break text mode).
 
 **Git:** work is on `master` (the user pushes themselves — do NOT push unless
 asked). Commits so far cover scaffold→config→skeleton→exec-validation→arm64→arm32.
@@ -65,9 +82,11 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
   - `MainActivity.kt` (Editor⇄Debugger screen switch via plain state, no nav lib),
     `ui/EditorScreen.kt`, `ui/AsmViewModel.kt`, `ui/DebuggerScreen.kt`,
     `ui/DebugViewModel.kt`
-  - `engine/ArchMode.kt` (ARM64/ARM32 + seeded examples),
+  - `engine/ArchMode.kt` (ARM64/ARM32; seeded examples live in `AsmViewModel`),
     `engine/AsmEngine.kt` (the pipeline; `assemble()` = as+ld only, shared by
-    Run and Debug), `engine/NativeBridge.kt` (JNI decl),
+    Run and Debug, returns `AsmOutput(prog, lineMap)`), `engine/LineMap.kt`
+    (source-line⇄address map from listing+map files; JVM-unit-tested),
+    `engine/NativeBridge.kt` (JNI decl),
     `engine/DebugBridge.kt` (debugger JNI decls), `engine/DebugSession.kt`
     (session wrapper — owns the pinned tracer thread), `engine/DebugState.kt`.
 - `app/src/main/cpp/` — `native-bridge.cpp` (`runProcess`),
@@ -87,8 +106,11 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
   version stamp, then we exec with `LD_LIBRARY_PATH=<that dir>`. (`useLegacyPackaging`
   is still set, harmless, but we don't rely on `nativeLibraryDir` for the toolchain.)
 - **The pipeline** (`AsmEngine.assembleAndRun`): write source to
-  `filesDir/work/<arch>/prog.s` → run `as` → `ld.bfd -static -e _start` → `chmod`
-  + exec `prog`. Each stage goes through `NativeBridge.runProcess(exe, args, cwd, env)`.
+  `filesDir/work/<arch>/prog.s` → run `as -aln=prog.lst` → `ld.bfd -static -e _start
+  -Map=prog.map` → `chmod` + exec `prog`. Each stage goes through
+  `NativeBridge.runProcess(exe, args, cwd, env)`. The listing + map feed
+  `LineMap` (debugger line⇄addr; Run ignores them); unparseable files degrade to
+  `LineMap.EMPTY` (debugger works, just without tap-line breakpoints).
 - **`runProcess`** (native): fork, dup stdout+stderr to one pipe, `setenv` each
   `KEY=VALUE` from `env`, `chdir(cwd)`, `execv`; parent drains to EOF then `waitpid`.
   Returns `"exit N|signal N|error msg\n<output>"`, parsed by `AsmEngine.parse`.
@@ -100,9 +122,12 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
   sets `PTRACE_O_EXITKILL`, steps via `PTRACE_SINGLESTEP`, reads regs via
   `PTRACE_GETREGSET`/`NT_PRSTATUS`. **Arch is auto-detected from the regset size**
   (arm64 `user_pt_regs` vs arm32 18-word compat layout). Replies are text frames:
-  `stopped|signalled|stepunsupported|exited|killed|error` line + a self-describing
+  `stopped|signalled|stepunsupported|exited|killed|error` line + optional
+  `breakpoint <hexaddr>` line (SIGTRAP stop at a set bp) + a self-describing
   `REGS name=hex …` line (arm64 x0–x30/sp/pc/pstate; arm32 r0–r15/cpsr) +
-  `OUT\n<bytes>`, parsed by `DebugSession.parseFrame`. Output pipe is `O_NONBLOCK`
+  optional `MEM <hexaddr>\n<hexbytes>` section (when a memory watch is set;
+  empty hex = unreadable addr) + `OUT\n<bytes>`, parsed by
+  `DebugSession.parseFrame`. Output pipe is `O_NONBLOCK`
   and drained in a `waitpid(WNOHANG)`+`poll` loop (`waitAndDrain`) to avoid
   full-pipe deadlock. **ptrace thread affinity**: all requests must come from the
   forking thread, so `DebugSession` (Kotlin) funnels every call through a
@@ -111,8 +136,20 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
   `waitAndDrain`. **arm32 = hardware single-step on the compat tracee** (works on
   arm64 kernels); if a kernel returns EIO, native replies `stepunsupported` and the
   UI disables Step / keeps Continue (see ADR 0001).
-  TODO task #5: breakpoints via `brk #0` + `PTRACE_POKETEXT`, memory via
-  `/proc/<pid>/mem` — protocol has slots reserved.
+- **Breakpoints** (task #5): trap opcodes `brk #0` = 0xD4200000 (arm64) /
+  `bkpt #0` = 0xE1200070 (arm32 ARM mode; we never emit Thumb), written with
+  PTRACE_POKETEXT as an **8-byte read-modify-4-bytes-write at the aligned
+  address** (POKETEXT moves 8 bytes on an arm64 tracer; instructions are 4).
+  A hit = SIGTRAP with pc ∈ breakpoint table (pc is NOT advanced past the trap
+  on either arch). Step/Continue off a bp = restore original → hw single-step →
+  re-arm → (for Continue) PTRACE_CONT; EIO on that internal step permanently
+  drops that bp (ADR-0001 kernels). Set/clear require a *stopped* tracee (UI
+  gates on `isStopped`). Memory watch: `debugSetMemWatch(addr, len≤256)` +
+  `pread` of `/proc/<pid>/mem` at every stop; `DebugSession.watchMemory()` also
+  returns an immediate frame via `debugStatus`, and the ViewModel consumes only
+  its `memory` part (it's a re-read of the same stop, not a new one).
+  UI: tap source line ⇄ addr via `LineMap`; lines without an address (labels,
+  directives, data) aren't tappable.
 
 ## Build / install / test
 - Build + install debug: `./gradlew installDebug`
@@ -132,9 +169,12 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
 - Inspect the app sandbox: `adb shell run-as com.rockmary.armlab ls -l files/...`.
 - **Alternate test device: Zebra TC51** (Android 8.1, arm64-v8a + arm32). Unlike the
   Redmi it **does allow `adb shell input tap`**, so the UI can be driven remotely —
-  used for the task-#4 debugger verification. Screen often starts dozing: wake with
-  `input keyevent 26` + `wm dismiss-keyguard` before screencap. Debugger logs are
-  under logcat tag `armlab-dbg`.
+  used for the task-#4 and task-#5 debugger verification. Screen often starts dozing:
+  wake with `input keyevent 26` + `wm dismiss-keyguard` before screencap. Debugger
+  logs are under logcat tag `armlab-dbg`. When `input text` into a focused field,
+  the soft keyboard shifts the whole layout up — re-screenshot and recompute tap
+  coordinates (or `input keyevent KEYCODE_BACK` to dismiss it) before tapping
+  buttons by position.
 
 ## Sourcing more Termux binaries (how the toolchain was obtained)
 Index: `curl -fsSL https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-<aarch64|arm>/Packages.gz`.

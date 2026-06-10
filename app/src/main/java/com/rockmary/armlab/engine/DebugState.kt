@@ -47,6 +47,12 @@ class Registers(val names: List<String>, val values: LongArray) {
     fun byName(n: String): Long? = names.indexOf(n).takeIf { it >= 0 }?.let { values[it] }
 }
 
+/**
+ * Bytes read from the tracee's memory watch at a stop. An empty [bytes] means
+ * the watched address was unreadable (e.g. unmapped).
+ */
+class MemSnapshot(val addr: Long, val bytes: ByteArray)
+
 /** Parsed result of one debugger operation (start/step/continue). */
 data class DebugState(
     val status: DebugStatus,
@@ -58,4 +64,8 @@ data class DebugState(
     val outputDelta: String = "",
     /** Human-readable detail for [DebugStatus.ERROR]. */
     val message: String? = null,
+    /** Address of the breakpoint this stop landed on, when it was one. */
+    val breakpointHit: Long? = null,
+    /** Contents of the active memory watch at this stop, when one is set. */
+    val memory: MemSnapshot? = null,
 )

@@ -9,9 +9,12 @@ package com.rockmary.armlab.engine
  *
  * debugStatus/debugStep/debugResume return one protocol frame:
  *   line 1 : "stopped <sig>" | "signalled <n>" | "exited <code>" |
- *            "killed <n>" | "error <message>"
- *   line 2 : "REGS <34 hex values: x0..x30 sp pc pstate>"  (stopped/signalled)
- *   then   : "OUT\n<captured stdout+stderr>"               (when non-empty)
+ *            "killed <n>" | "stepunsupported" | "error <message>"
+ *   then   : "breakpoint <hexaddr>"            (SIGTRAP stop at a breakpoint)
+ *   then   : "REGS name=hex name=hex …"        (stopped/signalled)
+ *   then   : "MEM <hexaddr>\n<hex bytes>"      (a memory watch is set; empty
+ *            hex line when the address is unreadable)
+ *   then   : "OUT\n<captured stdout+stderr>"   (when non-empty)
  */
 internal object DebugBridge {
     init {
@@ -38,8 +41,25 @@ internal object DebugBridge {
     /** One PTRACE_SINGLESTEP, then wait for the next stop/exit. */
     external fun debugStep(handle: Long): String
 
-    /** PTRACE_CONT until the next stop/exit (continue-to-end for now). */
+    /** PTRACE_CONT until the next stop (breakpoint/signal) or exit. */
     external fun debugResume(handle: Long): String
+
+    /**
+     * Patch a trap opcode (arm64 `brk #0` / arm32 `bkpt #0`) over the
+     * instruction at [addr] via PTRACE_POKETEXT, remembering the original.
+     * Returns "ok" or "error <message>". Idempotent. Tracee must be stopped.
+     */
+    external fun debugSetBreakpoint(handle: Long, addr: Long): String
+
+    /** Restore the original instruction at [addr]. Returns "ok" or "error …". */
+    external fun debugClearBreakpoint(handle: Long, addr: Long): String
+
+    /**
+     * Watch [len] bytes at [addr] (clamped to 256; len <= 0 clears the watch):
+     * every subsequent stop frame carries a MEM section with the bytes, read
+     * from /proc/<pid>/mem. Call [debugStatus] for an immediate refresh.
+     */
+    external fun debugSetMemWatch(handle: Long, addr: Long, len: Int)
 
     /**
      * SIGKILL the tracee without freeing the session. Unlike everything else

@@ -113,7 +113,7 @@ the NDK. **License:** binutils is GPLv3 — bundle/offer source (see README).
   `DebugViewModel`, `engine/{AsmEngine,NativeBridge,ArchMode,DebugBridge,
   DebugSession,DebugState}`. TODO: `BlockEditorScreen`, `BlocklyBridge`.
 
-## Build order / status (updated 2026-06-10)
+## Build order / status (updated 2026-06-10, evening)
 0. ✅ Docs: `PLAN.md`, `CLAUDE.md`, `README.md`.
 1. ✅ Gradle/NDK config (targetSdk 28, ABIs, CMake) + skeleton UI (editor + arch
    toggle + Run + console). Builds & installs.
@@ -135,8 +135,23 @@ the NDK. **License:** binutils is GPLv3 — bundle/offer source (see README).
    returns EIO for the compat step, the UI disables Step (note) and keeps
    Continue. See `docs/adrs/0001-arm32-debugging-hardware-single-step.md`. Still
    to re-verify on the Redmi Note 8T (Android 11).
-5. ⏭️ **NEXT** — Breakpoints + memory inspector; polish debugger UI.
-6. ☐ Blockly block editor + text⇄block toggle.
+5. ✅ Breakpoints + memory inspector + debugger UI overhaul. Breakpoints are
+   set by **tapping source lines** in a new source pane (line numbers, red ●
+   gutter dots, pc-line highlight with auto-scroll); the line⇄address map
+   comes from the `as -aln` listing + `ld -Map` file (static non-PIE ⇒ link
+   addr == runtime addr; parser unit-tested in `LineMapTest`). Engine patches
+   `brk #0` / `bkpt #0` via PTRACE_POKETEXT (8-byte read-modify-write),
+   recognizes hits by pc, and steps over them restore→singlestep→re-arm.
+   Memory inspector = a "watch" (`/proc/<pid>/mem`, ≤256 bytes) whose hex/ASCII
+   dump refreshes in every stop frame; address input takes hex or sp/pc.
+   Registers/Memory/Console now sit in tabs under the source pane.
+   **Verified on device** (Zebra TC51, arm64 kernel, both arches): set bp →
+   Continue stops at it ("Breakpoint @ addr", correct regs), Step executes the
+   restored original instruction and re-arms, toggle-off really clears it
+   (Continue runs to exit), msg bytes visible in the memory dump, hello-world
+   output + exit 0, no `avc: denied`, no orphaned tracees. Run path regression
+   OK with the new flags. Still to re-verify on the Redmi Note 8T.
+6. ☐ Blockly block editor + text⇄block toggle. **NEXT**
 
 ## Verification
 - **arm64 hello-world**: write→assemble→link→run; output in console; exit 0.

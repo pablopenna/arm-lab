@@ -15,9 +15,18 @@
 // Wire protocol — one frame per start/status/step/resume call:
 //   line 1 : "stopped <sig>" | "signalled <n>" | "exited <code>" |
 //            "killed <n>" | "stepunsupported" | "error <message>"
-//   line 2 : "REGS name=hex name=hex …"  (stopped/signalled; self-describing,
+//   then   : "breakpoint <hexaddr>"  (stopped via SIGTRAP at a set breakpoint)
+//   then   : "REGS name=hex name=hex …"  (stopped/signalled; self-describing,
 //            so arm64 emits x0..x30/sp/pc/pstate and arm32 emits r0..r15/cpsr)
+//   then   : "MEM <hexaddr>\n<hex bytes>"  (a memory watch is set; empty hex
+//            line when the watched address is unreadable)
 //   then   : "OUT\n<captured stdout+stderr>"  (when non-empty)
+//
+// Breakpoints patch a trap opcode (arm64 `brk #0`, arm32 `bkpt #0`) over the
+// instruction via PTRACE_POKETEXT; both leave pc pointing at the patched
+// address on SIGTRAP, so a hit is recognized by pc ∈ breakpoint set. Stepping
+// or continuing off a breakpoint restores the original word, hardware
+// single-steps once, then re-arms the trap.
 //
 // The implementation runs on the AArch64 ABI and traces *both* AArch64 and
 // AArch32 (compat) tracees — registers are arch-detected from the regset size.
@@ -40,7 +49,9 @@
 
 #if defined(__aarch64__)
 
+#include <algorithm>
 #include <atomic>
+#include <map>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -56,6 +67,10 @@
 
 namespace {
 
+constexpr uint32_t kBrkArm64 = 0xD4200000u;  // brk #0
+constexpr uint32_t kBkptArm32 = 0xE1200070u; // bkpt #0 (ARM mode)
+constexpr size_t kMaxMemWatch = 256;
+
 struct Session {
     std::atomic<pid_t> pid{-1};
     std::atomic<bool> alive{false};  // tracee exists (stopped or running)
@@ -63,6 +78,10 @@ struct Session {
     int pendingSignal = 0;     // non-SIGTRAP stop signal, re-injected on resume
     std::string error;         // non-empty => session permanently unusable
     std::string initialFrame;  // frame from the post-execv stop, for debugStatus
+    std::map<uint64_t, uint32_t> breakpoints;  // addr -> original instruction
+    uint32_t trapOpcode = kBrkArm64;  // set per tracee arch on first breakpoint
+    uint64_t memWatchAddr = 0;
+    size_t memWatchLen = 0;    // 0 => no watch
 };
 
 Session *toSession(jlong handle) {
@@ -189,6 +208,71 @@ bool readAndAppendRegs(pid_t pid, std::string &frame, unsigned long long *pcOut)
     return true;
 }
 
+// Reads the stopped tracee's pc and whether it is an AArch32 compat tracee
+// (same regset-size detection as readAndAppendRegs).
+bool getPc(pid_t pid, uint64_t *pc, bool *is32) {
+    uint64_t buf[64];
+    iovec iov{buf, sizeof(buf)};
+    if (ptrace(PTRACE_GETREGSET, pid, reinterpret_cast<void *>(NT_PRSTATUS), &iov) != 0) {
+        return false;
+    }
+    if (iov.iov_len >= sizeof(user_pt_regs)) {
+        *pc = reinterpret_cast<const user_pt_regs *>(buf)->pc;
+        if (is32) *is32 = false;
+    } else {
+        *pc = reinterpret_cast<const uint32_t *>(buf)[15];
+        if (is32) *is32 = true;
+    }
+    return true;
+}
+
+// PEEK/POKETEXT move one 8-byte word on an arm64 tracer, but instructions are
+// 4 bytes (both arches, ARM mode) and may sit in either half — so patch via
+// read-8/modify-4/write-8 at the aligned address.
+bool readWord32(pid_t pid, uint64_t addr, uint32_t *out) {
+    const uint64_t aligned = addr & ~7ULL;
+    errno = 0;
+    const long word = ptrace(PTRACE_PEEKTEXT, pid, reinterpret_cast<void *>(aligned), nullptr);
+    if (errno != 0) return false;
+    memcpy(out, reinterpret_cast<const char *>(&word) + (addr - aligned), 4);
+    return true;
+}
+
+bool writeWord32(pid_t pid, uint64_t addr, uint32_t val) {
+    const uint64_t aligned = addr & ~7ULL;
+    errno = 0;
+    long word = ptrace(PTRACE_PEEKTEXT, pid, reinterpret_cast<void *>(aligned), nullptr);
+    if (errno != 0) return false;
+    memcpy(reinterpret_cast<char *>(&word) + (addr - aligned), &val, 4);
+    return ptrace(PTRACE_POKETEXT, pid, reinterpret_cast<void *>(aligned),
+                  reinterpret_cast<void *>(word)) == 0;
+}
+
+// Appends the "MEM <hexaddr>\n<hex bytes>" section for the active memory
+// watch, read via /proc/<pid>/mem (works on any stopped tracee, no word-size
+// games). An unreadable address yields an empty hex line so the UI can say so.
+void appendMem(Session *s, std::string &frame) {
+    if (s->memWatchLen == 0 || !s->alive) return;
+    char tok[32];
+    snprintf(tok, sizeof(tok), "MEM %llx\n",
+             static_cast<unsigned long long>(s->memWatchAddr));
+    frame += tok;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/mem", static_cast<int>(s->pid.load()));
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        uint8_t buf[kMaxMemWatch];
+        const ssize_t r = pread(fd, buf, s->memWatchLen,
+                                static_cast<off_t>(s->memWatchAddr));
+        close(fd);
+        for (ssize_t i = 0; i < r; ++i) {
+            snprintf(tok, sizeof(tok), "%02x", buf[i]);
+            frame += tok;
+        }
+    }
+    frame += '\n';
+}
+
 // Classify a waitpid status, update the session, and build the reply frame.
 std::string classify(Session *s, int status, const std::string &out) {
     std::string frame;
@@ -217,8 +301,16 @@ std::string classify(Session *s, int status, const std::string &out) {
             s->pendingSignal = sig;
             frame = "signalled " + std::to_string(sig) + "\n";
         }
+        std::string regsLine;
         unsigned long long pc = 0;
-        const bool haveRegs = readAndAppendRegs(pid, frame, &pc);
+        const bool haveRegs = readAndAppendRegs(pid, regsLine, &pc);
+        if (sig == SIGTRAP && haveRegs && s->breakpoints.count(pc) != 0) {
+            char tok[32];
+            snprintf(tok, sizeof(tok), "breakpoint %llx\n", pc);
+            frame += tok;
+        }
+        frame += regsLine;
+        appendMem(s, frame);
         DLOGI("pid %d stopped sig=%d pc=0x%llx", pid, sig, haveRegs ? pc : 0ULL);
     } else {
         frame = "error unknown wait status\n";
@@ -231,6 +323,49 @@ std::string stepOrResume(Session *s, int request, const char *what) {
     if (s == nullptr) return "error invalid session";
     if (!s->error.empty()) return "error " + s->error;
     if (!s->alive) return "error session has ended";
+
+    std::string out;  // tracee output, accumulated across both waits below
+
+    // Stopped on one of our traps? Restore the original instruction and
+    // hardware single-step over it, re-arming the trap behind us — so Step
+    // executes the real instruction and Continue doesn't re-trap in place.
+    uint64_t pc = 0;
+    if (getPc(s->pid, &pc, nullptr) && s->breakpoints.count(pc) != 0) {
+        if (!writeWord32(s->pid, pc, s->breakpoints[pc])) {
+            return std::string("error breakpoint restore failed: ") + strerror(errno);
+        }
+        const int sig = s->pendingSignal;
+        errno = 0;
+        if (ptrace(PTRACE_SINGLESTEP, s->pid.load(), nullptr,
+                   reinterpret_cast<void *>(static_cast<long>(sig))) != 0) {
+            const int err = errno;
+            if (err == EIO) {
+                // No hardware single-step on this kernel (the ADR-0001
+                // fallback): the trap can never be stepped over, so drop this
+                // breakpoint (original instruction is already restored).
+                DLOGI("pid %d EIO stepping over bp 0x%llx; breakpoint dropped",
+                      s->pid.load(), static_cast<unsigned long long>(pc));
+                s->breakpoints.erase(pc);
+                if (request == PTRACE_SINGLESTEP) return "stepunsupported\n";
+                // request == CONT: fall through to the plain continue below.
+            } else {
+                writeWord32(s->pid, pc, s->trapOpcode);  // undo the restore
+                return std::string("error ") + what + " failed: " + strerror(err);
+            }
+        } else {
+            s->pendingSignal = 0;
+            const int status = waitAndDrain(s, out);
+            if (WIFSTOPPED(status)) writeWord32(s->pid, pc, s->trapOpcode);
+            // For Step, this *was* the step. For Continue, only keep going on
+            // a clean SIGTRAP step-stop; anything else (exit, kill, a real
+            // signal) is reported to the user instead.
+            if (request == PTRACE_SINGLESTEP ||
+                !(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP)) {
+                return classify(s, status, out);
+            }
+        }
+    }
+
     // Keep pendingSignal until the request succeeds: an EIO single-step does not
     // advance the tracee, so a pending signal must survive for a later resume.
     const int sig = s->pendingSignal;
@@ -244,7 +379,6 @@ std::string stepOrResume(Session *s, int request, const char *what) {
         return std::string("error ") + what + " failed: " + strerror(errno);
     }
     s->pendingSignal = 0;
-    std::string out;
     const int status = waitAndDrain(s, out);
     return classify(s, status, out);
 }
@@ -367,8 +501,64 @@ Java_com_rockmary_armlab_engine_DebugBridge_debugStatus(
     drainOutput(s, out);
     std::string frame = "stopped 5\n";
     readAndAppendRegs(s->pid, frame, nullptr);
+    appendMem(s, frame);
     if (!out.empty()) frame += "OUT\n" + sanitizeUtf8(out);
     return toJstring(env, frame);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_rockmary_armlab_engine_DebugBridge_debugSetBreakpoint(
+        JNIEnv *env, jobject /*thiz*/, jlong handle, jlong addr) {
+    Session *s = toSession(handle);
+    if (s == nullptr) return toJstring(env, "error invalid session");
+    if (!s->error.empty()) return toJstring(env, "error " + s->error);
+    if (!s->alive) return toJstring(env, "error session has ended");
+    const auto a = static_cast<uint64_t>(addr);
+    if (s->breakpoints.count(a) != 0) return toJstring(env, "ok");
+    bool is32 = false;
+    uint64_t pc = 0;
+    if (!getPc(s->pid, &pc, &is32)) {
+        return toJstring(env, std::string("error regs read failed: ") + strerror(errno));
+    }
+    s->trapOpcode = is32 ? kBkptArm32 : kBrkArm64;
+    uint32_t orig = 0;
+    if (!readWord32(s->pid, a, &orig)) {
+        return toJstring(env, std::string("error breakpoint peek failed: ") + strerror(errno));
+    }
+    if (!writeWord32(s->pid, a, s->trapOpcode)) {
+        return toJstring(env, std::string("error breakpoint poke failed: ") + strerror(errno));
+    }
+    s->breakpoints[a] = orig;
+    DLOGI("pid %d breakpoint set at 0x%llx (orig %08x)", s->pid.load(),
+          static_cast<unsigned long long>(a), orig);
+    return toJstring(env, "ok");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_rockmary_armlab_engine_DebugBridge_debugClearBreakpoint(
+        JNIEnv *env, jobject /*thiz*/, jlong handle, jlong addr) {
+    Session *s = toSession(handle);
+    if (s == nullptr) return toJstring(env, "error invalid session");
+    const auto a = static_cast<uint64_t>(addr);
+    const auto it = s->breakpoints.find(a);
+    if (it == s->breakpoints.end()) return toJstring(env, "ok");
+    // A dead tracee needs no unpatching; just forget the breakpoint.
+    if (s->alive && !writeWord32(s->pid, a, it->second)) {
+        return toJstring(env, std::string("error breakpoint restore failed: ") + strerror(errno));
+    }
+    s->breakpoints.erase(it);
+    DLOGI("pid %d breakpoint cleared at 0x%llx", s->pid.load(),
+          static_cast<unsigned long long>(a));
+    return toJstring(env, "ok");
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_rockmary_armlab_engine_DebugBridge_debugSetMemWatch(
+        JNIEnv * /*env*/, jobject /*thiz*/, jlong handle, jlong addr, jint len) {
+    Session *s = toSession(handle);
+    if (s == nullptr) return;
+    s->memWatchAddr = static_cast<uint64_t>(addr);
+    s->memWatchLen = len <= 0 ? 0 : std::min(static_cast<size_t>(len), kMaxMemWatch);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -435,6 +625,22 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_rockmary_armlab_engine_DebugBridge_debugResume(JNIEnv *env, jobject, jlong) {
     return env->NewStringUTF(kUnsupported);
 }
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_rockmary_armlab_engine_DebugBridge_debugSetBreakpoint(
+        JNIEnv *env, jobject, jlong, jlong) {
+    return env->NewStringUTF(kUnsupported);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_rockmary_armlab_engine_DebugBridge_debugClearBreakpoint(
+        JNIEnv *env, jobject, jlong, jlong) {
+    return env->NewStringUTF(kUnsupported);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_rockmary_armlab_engine_DebugBridge_debugSetMemWatch(
+        JNIEnv *, jobject, jlong, jlong, jint) {}
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_rockmary_armlab_engine_DebugBridge_debugInterrupt(JNIEnv *, jobject, jlong) {}
