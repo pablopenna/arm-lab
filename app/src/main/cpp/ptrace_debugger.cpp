@@ -14,13 +14,17 @@
 //
 // Wire protocol — one frame per start/status/step/resume call:
 //   line 1 : "stopped <sig>" | "signalled <n>" | "exited <code>" |
-//            "killed <n>" | "error <message>"
-//   line 2 : "REGS <34 hex values: x0..x30 sp pc pstate>"  (stopped/signalled)
-//   then   : "OUT\n<captured stdout+stderr>"               (when non-empty)
+//            "killed <n>" | "stepunsupported" | "error <message>"
+//   line 2 : "REGS name=hex name=hex …"  (stopped/signalled; self-describing,
+//            so arm64 emits x0..x30/sp/pc/pstate and arm32 emits r0..r15/cpsr)
+//   then   : "OUT\n<captured stdout+stderr>"  (when non-empty)
 //
-// Only AArch64 is implemented: 32-bit ARM kernels have no PTRACE_SINGLESTEP
-// (returns EIO; software stepping is a future task), and this file must still
-// compile for the armeabi-v7a ABI — hence the big #ifdef.
+// The implementation runs on the AArch64 ABI and traces *both* AArch64 and
+// AArch32 (compat) tracees — registers are arch-detected from the regset size.
+// Single-step is hardware on arm64; for an arm32 compat tracee the arm64 kernel
+// usually supports it too, but if it returns EIO we surface "stepunsupported"
+// and the UI falls back to run-to-end. The armeabi-v7a build (a 32-bit-only
+// device, where we cannot trace at all) gets the #else stubs.
 
 #include <jni.h>
 #include <android/log.h>
@@ -137,23 +141,52 @@ int waitAndDrain(Session *s, std::string &out) {
     }
 }
 
-bool readRegs(pid_t pid, user_pt_regs &regs) {
-    iovec iov{&regs, sizeof(regs)};
-    return ptrace(PTRACE_GETREGSET, pid, reinterpret_cast<void *>(NT_PRSTATUS), &iov) == 0;
-}
+// Reads the tracee's core registers (arch-detected from the returned regset
+// size) and appends a self-describing "REGS name=hex …" line. Handles both the
+// AArch64 tracee (user_pt_regs) and an AArch32 *compat* tracee (18-word layout).
+// Returns false if the regs could not be read (e.g. the tracee just exited);
+// also reports the tracee's pc via *pcOut when available, for logging.
+bool readAndAppendRegs(pid_t pid, std::string &frame, unsigned long long *pcOut) {
+    uint64_t buf[64];  // 512 bytes — far larger than either layout
+    iovec iov{buf, sizeof(buf)};
+    if (ptrace(PTRACE_GETREGSET, pid, reinterpret_cast<void *>(NT_PRSTATUS), &iov) != 0) {
+        return false;
+    }
 
-void appendRegs(std::string &frame, const user_pt_regs &regs) {
     frame += "REGS";
-    char hex[24];
-    auto add = [&](unsigned long long v) {
-        snprintf(hex, sizeof(hex), " %016llx", v);
-        frame += hex;
+    char tok[32];
+    auto add = [&](const char *name, unsigned long long v, int width) {
+        snprintf(tok, sizeof(tok), " %s=%0*llx", name, width, v);
+        frame += tok;
     };
-    for (unsigned long long x : regs.regs) add(x);  // x0..x30
-    add(regs.sp);
-    add(regs.pc);
-    add(regs.pstate);
+
+    if (iov.iov_len >= sizeof(user_pt_regs)) {
+        const auto *r = reinterpret_cast<const user_pt_regs *>(buf);
+        char name[8];
+        for (int i = 0; i <= 30; ++i) {
+            snprintf(name, sizeof(name), "x%d", i);
+            add(name, r->regs[i], 16);
+        }
+        add("sp", r->sp, 16);
+        add("pc", r->pc, 16);
+        add("pstate", r->pstate, 16);
+        if (pcOut) *pcOut = r->pc;
+    } else {
+        // AArch32 compat: uint32 r0..r12, sp(13), lr(14), pc(15), cpsr(16).
+        const auto *u = reinterpret_cast<const uint32_t *>(buf);
+        char name[8];
+        for (int i = 0; i <= 12; ++i) {
+            snprintf(name, sizeof(name), "r%d", i);
+            add(name, u[i], 8);
+        }
+        add("sp", u[13], 8);
+        add("lr", u[14], 8);
+        add("pc", u[15], 8);
+        add("cpsr", u[16], 8);
+        if (pcOut) *pcOut = u[15];
+    }
     frame += '\n';
+    return true;
 }
 
 // Classify a waitpid status, update the session, and build the reply frame.
@@ -176,8 +209,6 @@ std::string classify(Session *s, int status, const std::string &out) {
         frame = "killed " + std::to_string(sig) + "\n";
     } else if (WIFSTOPPED(status)) {
         const int sig = WSTOPSIG(status);
-        user_pt_regs regs{};
-        const bool haveRegs = readRegs(pid, regs);
         if (sig == SIGTRAP) {
             frame = "stopped 5\n";
         } else {
@@ -186,9 +217,9 @@ std::string classify(Session *s, int status, const std::string &out) {
             s->pendingSignal = sig;
             frame = "signalled " + std::to_string(sig) + "\n";
         }
-        DLOGI("pid %d stopped sig=%d pc=0x%llx", pid, sig,
-              haveRegs ? static_cast<unsigned long long>(regs.pc) : 0ULL);
-        if (haveRegs) appendRegs(frame, regs);
+        unsigned long long pc = 0;
+        const bool haveRegs = readAndAppendRegs(pid, frame, &pc);
+        DLOGI("pid %d stopped sig=%d pc=0x%llx", pid, sig, haveRegs ? pc : 0ULL);
     } else {
         frame = "error unknown wait status\n";
     }
@@ -200,12 +231,19 @@ std::string stepOrResume(Session *s, int request, const char *what) {
     if (s == nullptr) return "error invalid session";
     if (!s->error.empty()) return "error " + s->error;
     if (!s->alive) return "error session has ended";
+    // Keep pendingSignal until the request succeeds: an EIO single-step does not
+    // advance the tracee, so a pending signal must survive for a later resume.
     const int sig = s->pendingSignal;
-    s->pendingSignal = 0;
+    errno = 0;
     if (ptrace(request, s->pid.load(), nullptr,
                reinterpret_cast<void *>(static_cast<long>(sig))) != 0) {
+        // Some kernels have no hardware single-step for AArch32 compat tracees
+        // (returns EIO). Report it distinctly so the UI disables Step but keeps
+        // Continue; the tracee is untouched and the session stays valid.
+        if (request == PTRACE_SINGLESTEP && errno == EIO) return "stepunsupported\n";
         return std::string("error ") + what + " failed: " + strerror(errno);
     }
+    s->pendingSignal = 0;
     std::string out;
     const int status = waitAndDrain(s, out);
     return classify(s, status, out);
@@ -327,9 +365,8 @@ Java_com_rockmary_armlab_engine_DebugBridge_debugStatus(
     if (!s->alive) return toJstring(env, "error session has ended");
     std::string out;
     drainOutput(s, out);
-    user_pt_regs regs{};
     std::string frame = "stopped 5\n";
-    if (readRegs(s->pid, regs)) appendRegs(frame, regs);
+    readAndAppendRegs(s->pid, frame, nullptr);
     if (!out.empty()) frame += "OUT\n" + sanitizeUtf8(out);
     return toJstring(env, frame);
 }

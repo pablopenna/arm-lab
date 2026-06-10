@@ -8,6 +8,13 @@ enum class DebugStatus {
     /** Stopped by a real signal (e.g. SIGSEGV from bad asm); registers show the faulting state. */
     SIGNALLED,
 
+    /**
+     * Single-step is unavailable on this kernel for the tracee's arch (the arm32
+     * compat tracee returned EIO). The tracee is untouched and still stopped —
+     * the UI disables Step but keeps Continue.
+     */
+    STEP_UNSUPPORTED,
+
     /** Exited normally; [DebugState.signal] carries the exit code. */
     EXITED,
 
@@ -19,29 +26,25 @@ enum class DebugStatus {
 }
 
 /**
- * AArch64 general-purpose register snapshot: x0..x30, sp, pc, pstate —
- * the fixed 34-value order of the native REGS protocol line.
+ * A register snapshot, parsed from the self-describing native REGS line.
+ * Arch-agnostic: ARM64 carries x0..x30/sp/pc/pstate, ARM32 r0..r15/cpsr.
+ * [names] and [values] are parallel; ordering matches the native emission.
  */
-class Registers(val values: LongArray) {
+class Registers(val names: List<String>, val values: LongArray) {
     init {
-        require(values.size == COUNT) { "expected $COUNT registers, got ${values.size}" }
+        require(names.size == values.size) { "names/values length mismatch" }
     }
 
-    val sp: Long get() = values[31]
-    val pc: Long get() = values[32]
-    val pstate: Long get() = values[33]
+    val count: Int get() = values.size
 
-    /** Display name for index [i], matching the order of [values]. */
-    fun name(i: Int): String = when (i) {
-        31 -> "sp"
-        32 -> "pc"
-        33 -> "pstate"
-        else -> "x$i"
-    }
+    /** True for the 64-bit register set (has a `pstate`); false for ARM32. */
+    val is64: Boolean get() = names.contains("pstate")
 
-    companion object {
-        const val COUNT = 34
-    }
+    fun name(i: Int): String = names[i]
+    operator fun get(i: Int): Long = values[i]
+
+    /** Value of the named register, or null if absent. */
+    fun byName(n: String): Long? = names.indexOf(n).takeIf { it >= 0 }?.let { values[it] }
 }
 
 /** Parsed result of one debugger operation (start/step/continue). */

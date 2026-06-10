@@ -58,6 +58,66 @@ bundled `as`/`ld` ship as native libraries (so they're installed with execute
 permission), and your compiled program is linked statically and run from the app's
 private files directory.
 
+## Testing on a device over ADB
+
+A device or emulator is required to actually run/debug assembly. These are the
+`adb` commands used to drive and inspect the app during development. Set a shortcut
+first:
+
+```sh
+ADB=/path/to/android-sdk/platform-tools/adb   # e.g. .../platform-tools/adb
+```
+
+**Wake the screen and dismiss the lockscreen** (a dozing device screencaps black):
+
+```sh
+$ADB shell input keyevent 26        # power button — toggles the display on
+$ADB shell wm dismiss-keyguard      # get past the lockscreen
+$ADB shell dumpsys power | grep -E 'mWakefulness|Display Power'   # confirm Awake/ON
+```
+
+**Launch / restart the app:**
+
+```sh
+$ADB shell am start -n com.rockmary.armlab/.MainActivity
+$ADB shell am force-stop com.rockmary.armlab    # kill it first for a clean start
+```
+
+**Emulate touches** (tap coordinates are x y in pixels):
+
+```sh
+$ADB shell input tap 436 711        # tap the "Debug" button, for example
+$ADB shell input swipe 100 800 100 400   # scroll/swipe
+$ADB shell input keyevent KEYCODE_BACK
+```
+
+> ⚠️ **MIUI (the Redmi Note 8T) blocks `input tap` into the app** with an
+> `INJECT_EVENTS` SecurityException, so the UI can't be driven remotely there — tap
+> by hand and verify via logcat. The Zebra TC51 (Android 8.1) **does** allow
+> injected taps, so it's the better device for scripted UI testing.
+
+**Screenshot the current screen:**
+
+```sh
+$ADB exec-out screencap -p > /tmp/shot.png   # first capture is sometimes black; retry
+```
+
+**Watch the logs:**
+
+```sh
+$ADB logcat -c                                   # clear, then reproduce
+$ADB logcat -d -s armlab-dbg:*                   # debugger logs (pid, stops, pc)
+$ADB logcat -d | grep -iE 'avc:|armlab'          # SELinux + app lines
+$ADB logcat -d | grep -i 'avc: denied'           # exec-path regressions (should be empty)
+```
+
+**Inspect the app sandbox / check for stray processes:**
+
+```sh
+$ADB shell run-as com.rockmary.armlab ls -l files/work/arm64
+$ADB shell ps -A | grep -E 'files/work|/prog'    # orphaned tracees (should be none)
+```
+
 ## Licensing / attribution
 
 ARM Lab bundles the GNU Binutils assembler (`as`) and linker (`ld`), which are

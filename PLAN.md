@@ -122,15 +122,19 @@ the NDK. **License:** binutils is GPLv3 — bundle/offer source (see README).
    SELinux `avc: granted` for exec + dlopen from filesDir, no denials.
 3. ✅ arm32 toolchain (32-bit Termux build) + arch-generic engine + graceful
    64-bit-only handling. **Verified on device**: "Hello, ARM32", exit 0.
-4. ✅ ptrace debug engine (ARM64 only): start-under-trace stopped at `_start`,
-   single-step, continue-to-end, stop/kill, register view (x0–x30/sp/pc/pstate)
-   with changed-register highlight, tracee output streamed to console.
-   **Verified on device** (Zebra TC51, Android 8.1, arm64): pc advances exactly
-   one instruction per step (no vendor runaway-step bug), output appears after
-   stepping over the write `svc`, `exited 0` after the exit `svc` with controls
-   disabled, no orphaned tracees, no `avc: denied`. ARM32 shows a clean
-   "not yet supported" screen (no PTRACE_SINGLESTEP on arm32 kernels — software
-   stepping is deferred). Still to re-verify on the Redmi Note 8T (Android 11).
+4. ✅ ptrace debug engine (ARM64 **and** ARM32): start-under-trace stopped at
+   `_start`, single-step, continue-to-end, stop/kill, arch-aware register view
+   (arm64 x0–x30/sp/pc/pstate; arm32 r0–r15/cpsr) with changed-register
+   highlight, tracee output streamed to console. Self-describing named-register
+   wire protocol. **Verified on device** (Zebra TC51, Android 8.1, arm64 kernel):
+   both arches step exactly one instruction per tap, output after the write
+   `svc`, `exited 0` with controls disabled, no orphaned tracees, no
+   `avc: denied`. ARM32 runs as a *compat* tracee and the arm64 kernel supports
+   hardware single-step for it — the original "no PTRACE_SINGLESTEP on arm32"
+   concern only applies to native 32-bit kernels (we have none). If a kernel ever
+   returns EIO for the compat step, the UI disables Step (note) and keeps
+   Continue. See `docs/adrs/0001-arm32-debugging-hardware-single-step.md`. Still
+   to re-verify on the Redmi Note 8T (Android 11).
 5. ⏭️ **NEXT** — Breakpoints + memory inspector; polish debugger UI.
 6. ☐ Blockly block editor + text⇄block toggle.
 

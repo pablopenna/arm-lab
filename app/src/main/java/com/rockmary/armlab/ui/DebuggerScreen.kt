@@ -87,13 +87,16 @@ fun DebuggerScreen(vm: DebugViewModel = viewModel(), onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = vm::step, enabled = vm.canStep && !vm.isBusy) {
+                Button(
+                    onClick = vm::step,
+                    enabled = vm.isStopped && vm.stepSupported && !vm.isBusy,
+                ) {
                     Text("Step")
                 }
-                OutlinedButton(onClick = vm::continueToEnd, enabled = vm.canStep && !vm.isBusy) {
+                OutlinedButton(onClick = vm::continueToEnd, enabled = vm.isStopped && !vm.isBusy) {
                     Text("Continue")
                 }
-                OutlinedButton(onClick = { vm.stop() }, enabled = vm.canStep) {
+                OutlinedButton(onClick = { vm.stop() }, enabled = vm.isStopped) {
                     Text("Stop")
                 }
                 if (vm.isBusy) {
@@ -112,6 +115,14 @@ fun DebuggerScreen(vm: DebugViewModel = viewModel(), onBack: () -> Unit) {
                 style = MaterialTheme.typography.bodyMedium,
                 fontFamily = FontFamily.Monospace,
             )
+
+            vm.stepNote?.let { note ->
+                Text(
+                    note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
 
             Text("Registers", style = MaterialTheme.typography.labelMedium)
             Surface(
@@ -161,6 +172,7 @@ private fun RegisterGrid(regs: Registers, changed: Set<Int>) {
         fontSize = 10.sp,
         lineHeight = 16.sp,
     )
+    val digits = if (regs.is64) 16 else 8
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
         modifier = Modifier
@@ -168,7 +180,7 @@ private fun RegisterGrid(regs: Registers, changed: Set<Int>) {
             .padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        items((0 until Registers.COUNT).toList()) { i ->
+        items((0 until regs.count).toList()) { i ->
             val highlight = i in changed
             val color = if (highlight) MaterialTheme.colorScheme.primary
             else MaterialTheme.colorScheme.onSurfaceVariant
@@ -184,7 +196,7 @@ private fun RegisterGrid(regs: Registers, changed: Set<Int>) {
                     softWrap = false,
                 )
                 Text(
-                    "%016x".format(regs.values[i]),
+                    "%0${digits}x".format(regs[i]),
                     style = style,
                     color = color,
                     fontWeight = weight,

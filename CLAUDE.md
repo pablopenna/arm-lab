@@ -16,17 +16,21 @@ See `PLAN.md` for the full plan and live build-order status.
   is confirmed on real hardware.
 - Toolchain = GNU binutils 2.46.0 (Termux build) bundled in assets, per arch.
 
-**ptrace debug engine (task #4) DONE — verified on a Zebra TC51 (Android 8.1,
-arm64; the Redmi wasn't plugged in that day):** Debug button → assemble+link →
-launch under ptrace stopped at `_start`; Step / Continue / Stop; register grid
-(x0–x30, sp, pc, pstate) with changed-register highlight; tracee output streams
-to the console. Step advanced exactly one instruction per tap (no vendor
-runaway-step bug on that kernel); stepping over the exit `svc` reports
-"Exited with code 0" with controls disabled; no orphaned tracees; no
-`avc: denied`. **ARM64 only:** arm32 kernels have no `PTRACE_SINGLESTEP`
-(returns EIO; GDB does software stepping instead) — ARM32 shows a clean
-"not yet supported" screen by design. Re-verify on the Redmi when available
-(vendor-kernel step quirks are per-device).
+**ptrace debug engine (task #4) DONE for BOTH arches — verified on a Zebra TC51
+(Android 8.1, arm64 kernel; the Redmi wasn't plugged in that day):** Debug button
+→ assemble+link → launch under ptrace stopped at `_start`; Step / Continue / Stop;
+arch-aware register grid (arm64 x0–x30/sp/pc/pstate; arm32 r0–r15/cpsr) with
+changed-register highlight; tracee output streams to the console. Both arches step
+exactly one instruction per tap; stepping over the exit `svc` reports "Exited with
+code 0" with controls disabled; no orphaned tracees; no `avc: denied`.
+**ARM32 works via hardware single-step**: the arm32 prog runs as a *compat* tracee
+under the arm64 app process, and the arm64 kernel's single-step state machine
+handles it — the "no PTRACE_SINGLESTEP on arm32" limitation only applies to native
+32-bit kernels, which we don't have. Fallback: if a kernel returns EIO for the
+compat step, the native side replies `stepunsupported`, the UI disables Step (with
+a note) and keeps Continue. Decision recorded in
+`docs/adrs/0001-arm32-debugging-hardware-single-step.md`. Re-verify on the Redmi
+when available (step behaviour can be per-device).
 
 **Next up (task #5 in PLAN build order):** breakpoints (`brk #0` patching via
 `PTRACE_POKETEXT`) + memory inspector (`/proc/<pid>/mem`) + debugger UI polish.
@@ -90,17 +94,23 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
   Returns `"exit N|signal N|error msg\n<output>"`, parsed by `AsmEngine.parse`.
 - **Static link** (`ld -static -e _start`, no libc) → bare ELF doing raw `svc #0`
   syscalls. Hello-world = `write`(fd 1) + `exit`.
-- **Debugger** (`ptrace_debugger.cpp`, ARM64 only — `#ifdef __aarch64__`, armeabi-v7a
-  gets stubs): `fork` → child `PR_SET_PDEATHSIG` + `PTRACE_TRACEME` + `execv`; parent
+- **Debugger** (`ptrace_debugger.cpp`; the arm64 app build via `#ifdef __aarch64__`
+  traces *both* arm64 and arm32-compat tracees, the rare armeabi-v7a app build gets
+  stubs): `fork` → child `PR_SET_PDEATHSIG` + `PTRACE_TRACEME` + `execv`; parent
   sets `PTRACE_O_EXITKILL`, steps via `PTRACE_SINGLESTEP`, reads regs via
-  `PTRACE_GETREGSET`/`NT_PRSTATUS`. Replies are text frames:
-  `stopped|signalled|exited|killed|error` line + `REGS <34 hex>` + `OUT\n<bytes>`,
-  parsed by `DebugSession.parseFrame`. Output pipe is `O_NONBLOCK` and drained in a
-  `waitpid(WNOHANG)`+`poll` loop (`waitAndDrain`) to avoid full-pipe deadlock.
-  **ptrace thread affinity**: all requests must come from the forking thread, so
-  `DebugSession` (Kotlin) funnels every call through a per-session single-threaded
-  executor ("armlab-tracer") — never call `DebugBridge` directly. `debugInterrupt`
-  (SIGKILL, any-thread-safe) breaks a continue blocked in `waitAndDrain`.
+  `PTRACE_GETREGSET`/`NT_PRSTATUS`. **Arch is auto-detected from the regset size**
+  (arm64 `user_pt_regs` vs arm32 18-word compat layout). Replies are text frames:
+  `stopped|signalled|stepunsupported|exited|killed|error` line + a self-describing
+  `REGS name=hex …` line (arm64 x0–x30/sp/pc/pstate; arm32 r0–r15/cpsr) +
+  `OUT\n<bytes>`, parsed by `DebugSession.parseFrame`. Output pipe is `O_NONBLOCK`
+  and drained in a `waitpid(WNOHANG)`+`poll` loop (`waitAndDrain`) to avoid
+  full-pipe deadlock. **ptrace thread affinity**: all requests must come from the
+  forking thread, so `DebugSession` (Kotlin) funnels every call through a
+  per-session single-threaded executor ("armlab-tracer") — never call `DebugBridge`
+  directly. `debugInterrupt` (SIGKILL, any-thread-safe) breaks a continue blocked in
+  `waitAndDrain`. **arm32 = hardware single-step on the compat tracee** (works on
+  arm64 kernels); if a kernel returns EIO, native replies `stepunsupported` and the
+  UI disables Step / keeps Continue (see ADR 0001).
   TODO task #5: breakpoints via `brk #0` + `PTRACE_POKETEXT`, memory via
   `/proc/<pid>/mem` — protocol has slots reserved.
 

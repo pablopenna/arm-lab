@@ -31,11 +31,19 @@ class DebugViewModel : ViewModel() {
     var isBusy by mutableStateOf(false)
         private set
 
-    /** True while the tracee is stopped and can be stepped/continued. */
-    var canStep by mutableStateOf(false)
+    /** True while the tracee is stopped and alive (gates Continue and Stop). */
+    var isStopped by mutableStateOf(false)
         private set
 
-    /** Non-null when debugging is unavailable for the chosen arch (ARM32). */
+    /** False once the kernel reports single-step unavailable (gates Step). */
+    var stepSupported by mutableStateOf(true)
+        private set
+
+    /** Caption shown when [stepSupported] is false. */
+    var stepNote by mutableStateOf<String?>(null)
+        private set
+
+    /** Non-null when debugging cannot run at all (e.g. a 32-bit-only device). */
     var unsupported by mutableStateOf<String?>(null)
         private set
 
@@ -50,16 +58,10 @@ class DebugViewModel : ViewModel() {
         changed = emptySet()
         console = ""
         stepCount = 0
-        canStep = false
+        isStopped = false
+        stepSupported = true
+        stepNote = null
         unsupported = null
-        if (arch != ArchMode.ARM64) {
-            // ARM32 kernels have no PTRACE_SINGLESTEP; software stepping is a
-            // future task. Never start a session — show the message instead.
-            unsupported = "Debugging is not yet supported for ${arch.label}.\n" +
-                "Switch to ARM64 to step through code."
-            statusText = ""
-            return
-        }
         statusText = "Assembling…"
         isBusy = true
         val appContext = context.applicationContext
@@ -70,8 +72,15 @@ class DebugViewModel : ViewModel() {
                     apply(s.initialState)
                 },
                 onFailure = { e ->
-                    statusText = "Failed to start"
-                    console = e.message ?: "unknown error"
+                    val msg = e.message ?: "unknown error"
+                    // Whole-device incapability (e.g. a 32-bit-only phone) → full
+                    // message; assemble/link errors → console.
+                    if ("ARM64" in msg) {
+                        unsupported = msg
+                    } else {
+                        statusText = "Failed to start"
+                        console = msg
+                    }
                 },
             )
             isBusy = false
@@ -79,7 +88,10 @@ class DebugViewModel : ViewModel() {
     }
 
     /** Execute exactly one instruction. */
-    fun step() = doOp { it.step() }
+    fun step() {
+        if (!stepSupported) return
+        doOp { it.step() }
+    }
 
     /** Run until the program stops or ends. */
     fun continueToEnd() = doOp { it.continueToEnd() }
@@ -91,7 +103,7 @@ class DebugViewModel : ViewModel() {
         s.destroy()
         if (!quiet) {
             statusText = "Session stopped"
-            canStep = false
+            isStopped = false
         }
     }
 
@@ -102,7 +114,7 @@ class DebugViewModel : ViewModel() {
 
     private fun doOp(op: suspend (DebugSession) -> DebugState) {
         val s = session ?: return
-        if (isBusy || !canStep) return
+        if (isBusy || !isStopped) return
         isBusy = true
         viewModelScope.launch {
             apply(op(s))
@@ -114,31 +126,39 @@ class DebugViewModel : ViewModel() {
         console += state.outputDelta
         state.regs?.let { new ->
             changed = regs?.let { old ->
-                (0 until Registers.COUNT).filter { old.values[it] != new.values[it] }.toSet()
+                val n = minOf(old.count, new.count)
+                (0 until n).filter { old.values[it] != new.values[it] }.toSet()
             } ?: emptySet()
             regs = new
         }
         when (state.status) {
             DebugStatus.STOPPED -> {
-                statusText = "Stopped @ ${hex(state.regs?.pc)} (step $stepCount)"
+                statusText = "Stopped @ ${hex(state.regs?.byName("pc"))} (step $stepCount)"
                 stepCount++
-                canStep = true
+                isStopped = true
             }
             DebugStatus.SIGNALLED -> {
-                statusText = "${sigName(state.signal)} @ ${hex(state.regs?.pc)}"
-                canStep = true // stepping delivers the signal (usually fatal)
+                statusText = "${sigName(state.signal)} @ ${hex(state.regs?.byName("pc"))}"
+                isStopped = true // stepping delivers the signal (usually fatal)
+            }
+            DebugStatus.STEP_UNSUPPORTED -> {
+                // Tracee untouched; keep it stopped but turn Step off.
+                stepSupported = false
+                stepNote = "Single-step isn't available for ARM32 on this " +
+                    "device's kernel — use Continue to run."
+                isStopped = true
             }
             DebugStatus.EXITED -> {
                 statusText = "Exited with code ${state.signal}"
-                canStep = false
+                isStopped = false
             }
             DebugStatus.KILLED -> {
                 statusText = "Killed by ${sigName(state.signal)}"
-                canStep = false
+                isStopped = false
             }
             DebugStatus.ERROR -> {
                 statusText = state.message ?: "debugger error"
-                canStep = false
+                isStopped = false
             }
         }
     }

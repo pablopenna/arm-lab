@@ -74,13 +74,8 @@ class DebugSession private constructor(
          * in [DebugSession.initialState].
          */
         suspend fun start(context: Context, source: String, arch: ArchMode): Result<DebugSession> {
-            if (arch != ArchMode.ARM64) {
-                return Result.failure(
-                    UnsupportedOperationException(
-                        "Debugging is not yet supported for ${arch.label}. Switch to ARM64."
-                    )
-                )
-            }
+            // Both arches are debuggable on an arm64 device (the arm32 prog runs
+            // as a compat tracee). debugStart auto-detects the tracee's arch.
             val prog = withContext(Dispatchers.IO) { AsmEngine.assemble(context, source, arch) }
                 .getOrElse { return Result.failure(it) }
 
@@ -118,10 +113,18 @@ class DebugSession private constructor(
             val header = takeLine()
             var regs: Registers? = null
             if (rest.startsWith("REGS ")) {
-                val values = takeLine().removePrefix("REGS ").trim()
-                    .split(' ')
-                    .mapNotNull { it.toULongOrNull(16)?.toLong() }
-                if (values.size == Registers.COUNT) regs = Registers(values.toLongArray())
+                // "REGS name=hex name=hex …" — self-describing, arch-agnostic.
+                val names = mutableListOf<String>()
+                val values = mutableListOf<Long>()
+                for (tok in takeLine().removePrefix("REGS ").trim().split(' ')) {
+                    val eq = tok.indexOf('=')
+                    val v = if (eq >= 0) tok.substring(eq + 1).toULongOrNull(16) else null
+                    if (eq >= 0 && v != null) {
+                        names += tok.substring(0, eq)
+                        values += v.toLong()
+                    }
+                }
+                if (names.isNotEmpty()) regs = Registers(names, values.toLongArray())
             }
             val out = if (rest.startsWith("OUT\n")) rest.substring(4) else ""
 
@@ -130,6 +133,7 @@ class DebugSession private constructor(
             return when (parts.firstOrNull()) {
                 "stopped" -> DebugState(DebugStatus.STOPPED, arg?.toIntOrNull() ?: 0, regs, out)
                 "signalled" -> DebugState(DebugStatus.SIGNALLED, arg?.toIntOrNull() ?: 0, regs, out)
+                "stepunsupported" -> DebugState(DebugStatus.STEP_UNSUPPORTED, outputDelta = out)
                 "exited" -> DebugState(DebugStatus.EXITED, arg?.toIntOrNull() ?: 0, outputDelta = out)
                 "killed" -> DebugState(DebugStatus.KILLED, arg?.toIntOrNull() ?: 0, outputDelta = out)
                 else -> DebugState(
