@@ -39,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,8 +56,9 @@ fun EditorScreen(
     onDebug: (source: String, arch: ArchMode) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
+    var fullscreen by rememberSaveable { mutableStateOf(false) }
     Scaffold(
-        topBar = { TopAppBar(title = { Text("ARM Lab") }) },
+        topBar = { if (!fullscreen) TopAppBar(title = { Text("ARM Lab") }) },
     ) { padding ->
         Column(
             modifier = Modifier
@@ -65,7 +67,7 @@ fun EditorScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            if (!fullscreen) SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 ArchMode.entries.forEachIndexed { index, mode ->
                     SegmentedButton(
                         selected = vm.arch == mode,
@@ -76,28 +78,65 @@ fun EditorScreen(
                 }
             }
 
-            OutlinedTextField(
-                value = vm.source,
-                onValueChange = vm::onSourceChange,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace),
-                label = { Text("Assembly") },
+            if (!fullscreen) SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                EditorMode.entries.forEachIndexed { index, mode ->
+                    SegmentedButton(
+                        selected = vm.editorMode == mode,
+                        onClick = { vm.onModeChange(mode) },
+                        shape = SegmentedButtonDefaults.itemShape(index, EditorMode.entries.size),
+                        enabled = !vm.isRunning,
+                    ) { Text(mode.label) }
+                }
+            }
+
+            EditorHeader(
+                title = if (vm.editorMode == EditorMode.Text) "Assembly" else "Blocks",
+                fullscreen = fullscreen,
+                onToggle = { fullscreen = !fullscreen },
             )
+
+            when (vm.editorMode) {
+                EditorMode.Text -> OutlinedTextField(
+                    value = vm.source,
+                    onValueChange = vm::onSourceChange,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace),
+                )
+
+                EditorMode.Blocks -> BlockEditor(
+                    arch = vm.arch,
+                    blocks = vm.blocks,
+                    onBlocksChange = vm::onBlocksChange,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                )
+            }
 
             var menuOpen by remember { mutableStateOf(false) }
             var confirmRemoveComments by remember { mutableStateOf(false) }
-            Row(
+            if (!fullscreen) Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box {
-                    IconButton(onClick = { menuOpen = true }, enabled = !vm.isRunning) {
+                    IconButton(
+                        onClick = { menuOpen = true },
+                        enabled = !vm.isRunning && vm.editorMode == EditorMode.Text,
+                    ) {
                         Icon(Icons.Default.MoreVert, contentDescription = "Editor menu")
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Format") },
+                            onClick = {
+                                menuOpen = false
+                                vm.formatSource()
+                            },
+                        )
                         DropdownMenuItem(
                             text = { Text("Remove comments") },
                             onClick = {
@@ -109,7 +148,7 @@ fun EditorScreen(
                 }
                 Spacer(Modifier.weight(1f))
                 OutlinedButton(
-                    onClick = { onDebug(vm.source, vm.arch) },
+                    onClick = { onDebug(vm.effectiveSource, vm.arch) },
                     enabled = !vm.isRunning,
                 ) {
                     Text("Debug")
@@ -150,8 +189,8 @@ fun EditorScreen(
                 )
             }
 
-            Text("Output", style = MaterialTheme.typography.labelMedium)
-            Surface(
+            if (!fullscreen) Text("Output", style = MaterialTheme.typography.labelMedium)
+            if (!fullscreen) Surface(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
@@ -169,6 +208,20 @@ fun EditorScreen(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun EditorHeader(title: String, fullscreen: Boolean, onToggle: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, style = MaterialTheme.typography.labelMedium)
+        Spacer(Modifier.weight(1f))
+        TextButton(onClick = onToggle) {
+            Text(if (fullscreen) "Exit full screen" else "Full screen")
         }
     }
 }

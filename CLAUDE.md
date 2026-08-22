@@ -1,12 +1,20 @@
 # CLAUDE.md — guidance for working in this repo
 
+## Writing guidelines
+Be clear and concise. use minimum amount of words needed.
+
+## Code guidelines
+Make code describe what is being done instead of relying on comments.
+Do not use comments unless strictly needed if the code is not clear enough.
+Do not automatically commit nor push unless explicitly told so.
+
 ## What this project is
 **ARM Lab**: a native Android app that assembles, links, and **really executes**
 ARM assembly on the device's own CPU, with a debugger (step / breakpoints /
-registers / memory) and two authoring modes (typed text + Blockly visual blocks).
+registers / memory) and two authoring modes (typed text + visual blocks).
 See `PLAN.md` for the full plan and live build-order status.
 
-## Current status (updated 2026-06-10) — where we left off
+## Current status (updated 2026-08-22) — where we left off
 **Working & verified on device (Redmi Note 8T, Android 11, arm64 + arm32-capable):**
 - Skeleton Compose UI: arch toggle (ARM64/ARM32), code editor, Run, console.
 - Real end-to-end pipeline for **both ARM64 and ARM32**: editor source → `as` →
@@ -49,10 +57,18 @@ original instruction and re-arms the trap, toggle-off really unpatches
 `avc: denied`, no orphaned tracees; Run path regression OK with the new flags.
 Still to re-verify on the Redmi Note 8T (tasks #4 and #5).
 
-**Next up (task #6 in PLAN build order):** Blockly visual block editor —
-locally-bundled Blockly in a WebView, arch-aware instruction blocks, one-way
-blocks→asm generation into the same pipeline, text⇄block toggle, graceful
-disable on too-old WebViews (never break text mode).
+**Visual block editor (task #6) DONE — native Compose, device-verified:** a
+Text/Blocks segmented toggle in `EditorScreen` swaps the text field for
+`ui/BlockEditor.kt`. Blocks generate asm one-way through `engine/BlockProgram.kt`
+into the existing pipeline; leaving Blocks copies the generated asm into the text
+buffer. **Verified on a REDMI Note 15 Pro (Android 16)**: ARM64 blocks → "Hello,
+ARM64" exit 0, ARM32 blocks → "Hello, ARM32" exit 0, no `avc: denied`.
+A Blockly-in-WebView version was built first and **deleted** — see
+`docs/adrs/0002-native-compose-block-editor.md`. Do not reintroduce a WebView
+here without reading it.
+
+**Next up:** device verification of task #6, plus the still-pending re-verification
+of tasks #4 and #5 on the Redmi Note 8T.
 
 **Git:** work is on `master` (the user pushes themselves — do NOT push unless
 asked). Commits so far cover scaffold→config→skeleton→exec-validation→arm64→arm32.
@@ -82,6 +98,9 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
   - `MainActivity.kt` (Editor⇄Debugger screen switch via plain state, no nav lib),
     `ui/EditorScreen.kt`, `ui/AsmViewModel.kt`, `ui/DebuggerScreen.kt`,
     `ui/DebugViewModel.kt`
+  - `ui/BlockEditor.kt` (block editor UI: drag-to-reorder, dropdowns, operand slots)
+  - `engine/BlockProgram.kt` (block model + one-way generator; pure Kotlin,
+    JVM-unit-tested in `BlockProgramTest`)
   - `engine/ArchMode.kt` (ARM64/ARM32; seeded examples live in `AsmViewModel`),
     `engine/AsmEngine.kt` (the pipeline; `assemble()` = as+ld only, shared by
     Run and Debug, returns `AsmOutput(prog, lineMap)`), `engine/LineMap.kt`
@@ -96,7 +115,6 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
 - `app/src/main/assets/smoke/hello_arm64` — known-good static ELF fixture (no longer
   on the run path; kept for exec-path regression testing). Built by
   `tools/smoke/build.sh` with NDK clang.
-- TODO dirs (not created yet): `assets/blockly/`.
 
 ## Key mechanics to remember
 - **Toolchain delivery (IMPORTANT — not the jniLibs approach):** the bundled `as`/`ld`
@@ -151,10 +169,40 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
   UI: tap source line ⇄ addr via `LineMap`; lines without an address (labels,
   directives, data) aren't tappable.
 
+- **Block editor**: pure Compose, no WebView. `engine/BlockProgram.kt` owns the
+  model (`AsmBlock` sealed class + `Operand`) and `generate()`, which emits the
+  same text a user would type. A program is one flat statement list inside
+  `_start`; the only nesting is one operand slot on `BinOp`/`Cmp`.
+- **Drag-to-reorder gotcha**: the reorder handle's `Modifier.pointerInput` is keyed
+  on `block.id`, **never on the item index**. Items are keyed by id, so a reorder
+  changes the dragged item's index; keying on index changes the `pointerInput` key,
+  which restarts the gesture detector and cancels the drag after a single move.
+  The gesture also resolves its position from the *current* list each frame
+  (`rememberUpdatedState`), not from the captured `index`.
+- **Editor menu** (⋮, text mode only): "Format" and "Remove comments", both pure
+  functions in `AsmViewModel.Companion` (`format` / `stripComments`) so they are
+  JVM-tested. `format` moves whitespace only — labels and file-level directives at
+  column 0, everything else indented with the mnemonic padded to an 8-char field —
+  so it needs no confirmation, unlike the destructive comment strip. It is
+  idempotent and reproduces `EXAMPLES` exactly; both are pinned by tests.
+- **Full screen**: `EditorScreen` keeps a `fullscreen` flag (`rememberSaveable`)
+  that hides the top bar, arch/mode toggles, action buttons and Output, leaving
+  just the editor pane and its header. Works in both Text and Blocks modes.
+- **Arch switch and the syscall convention (IMPORTANT)**: `BlockProgram.remap`
+  renames registers only (x5→r5, no counterpart ⇒ first register). It **cannot**
+  translate the syscall convention — ARM64 uses x8 with write=64/exit=93, ARM32
+  uses **r7** with write=4/exit=1. So `AsmViewModel.onArchChange` swaps an
+  *untouched* example wholesale (`blocks == helloWorld(oldArch)`) rather than
+  remapping it, mirroring what the text buffer already does. Removing that check
+  silently produces a broken ARM32 program.
+
 ## Build / install / test
 - Build + install debug: `./gradlew installDebug`
-- Run unit/instrumented as generated by scaffold: `./gradlew test` /
-  `connectedAndroidTest`.
+- Run unit/instrumented tests: `./gradlew test` / `connectedAndroidTest`.
+  JVM suite = `LineMapTest` (listing/map parsing), `StripCommentsTest`
+  (`AsmViewModel.stripComments`; `//` vs `@` per arch, block comments, comment
+  tokens inside `.ascii` strings) and `BlockProgramTest` (block generator vs the
+  seeded examples, arch remap, syscall-convention limitation).
 - A device/emulator is required to actually run assembly. arm32 tests need a target
   with 32-bit support (most emulator images, older devices).
 
@@ -184,11 +232,20 @@ A `.deb` is an `ar` archive → `tar xf data.tar.xz`; Termux installs under
 deps: libbfd, libopcodes(arm64 only), libctf, libsframe, libz, libzstd.
 
 ## Gotchas
+- **`ro.product.cpu.abilist32` being empty does NOT mean arm32 is unavailable.**
+  It reports which app ABIs Android supports, and modern phones ship 64-bit-only
+  Android. Our programs are *static* ELFs `execve`'d directly: they need no 32-bit
+  system libraries, only kernel `CONFIG_COMPAT`. Verified 2026-08-22 on a REDMI
+  Note 15 Pro (Android 16, `abilist32` empty) — arm32 hello-world printed and
+  exited 0. Judge arm32 support by running something, never by that property.
+- **A hello-world that dies with SIGILL (signal 4) and prints nothing** is almost
+  always a wrong syscall convention, not a CPU/exec problem: with the wrong
+  register the `svc` is a no-op, the program never exits, and it falls through
+  into its own `.ascii` data and executes it. ARM64 uses x8 (write 64, exit 93);
+  ARM32 uses **r7** (write 4, exit 1).
 - **`avc: denied` in logcat** = the SELinux exec path regressed (e.g. someone bumped
   targetSdk, or exec'd from the wrong dir). First thing to check if execution fails.
   (Normal/expected lines are `avc: granted` for our toolchain — those are fine.)
 - **ptrace single-step quirks** vary by vendor kernel; may need per-device handling.
-- **WebView too old** on ancient arm32 phones → block mode must disable gracefully;
-  never let it break text mode.
 - **GPL**: binutils is GPLv3 — keep the source-offer/attribution in `THIRD_PARTY.md`
   and README intact.

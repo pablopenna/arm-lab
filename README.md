@@ -15,13 +15,15 @@ phone — then step through it in a built-in debugger.
   emulator.
 - **Two architecture modes**
   - **arm64 (AArch64)** — works on virtually every modern phone.
-  - **arm32 (ARMv7)** — for older devices. *Note: many phones from ~2023 onward are
-    64-bit-only and physically cannot run 32-bit code; on those, arm32 mode reports
-    a clear "unsupported on this CPU" message.*
+  - **arm32 (ARMv7)** — *Note: some recent phones cannot execute 32-bit code at
+    all; on those, arm32 mode fails rather than running. This is not the same as
+    the phone shipping 64-bit-only Android — ARM Lab's programs are statically
+    linked and need no 32-bit system libraries, so arm32 still works on many
+    64-bit-only Android devices (verified on Android 16).*
 - **Two ways to write code**
   - **Text editor** — type assembly directly.
-  - **Visual blocks** — drag instruction blocks and plug register/immediate/label
-    operands into their slots; the blocks generate assembly for you.
+  - **Visual blocks** — build the program from instruction blocks with dropdown
+    registers and editable operands; the blocks generate assembly for you.
 - **Debugger** — single-step, breakpoints, and live views of registers, flags, and
   memory.
 
@@ -54,9 +56,9 @@ You'll need Android Studio (or the Android SDK + NDK) and a device or emulator. 
 
 Android 10+ forbids apps from executing binaries in their own writable storage
 unless the app targets API ≤ 28. ARM Lab targets 28 to keep that ability. The
-bundled `as`/`ld` ship as native libraries (so they're installed with execute
-permission), and your compiled program is linked statically and run from the app's
-private files directory.
+bundled `as`/`ld` ship as assets, are unpacked into the app's private files
+directory on first run, and your compiled program is linked statically and run from
+that same directory.
 
 ## Testing on a device over ADB
 
@@ -123,4 +125,5 @@ $ADB shell ps -A | grep -E 'files/work|/prog'    # orphaned tracees (should be n
 ARM Lab bundles the GNU Binutils assembler (`as`) and linker (`ld`), which are
 licensed under the **GNU GPL v3**. In accordance with the GPL, the corresponding
 source for the bundled binaries is available on request / at the upstream project.
+See `THIRD_PARTY.md` for the full component list.
 The rest of ARM Lab is licensed under <PROJECT-LICENSE> (TBD).

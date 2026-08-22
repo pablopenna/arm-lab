@@ -11,10 +11,10 @@ phone's own CPU, with a debugger-style UX and a visual block editor.
     (Pixel 7+/Tensor G2+, Snapdragon 8 Gen 2+, most 2023+ flagships). Acceptable.
 - **Two authoring modes**
   - **Text** — manually typed assembly (primary, always available).
-  - **Visual blocks** — Scratch/Blockly-style: each instruction is a block with
-    operand slots; operands are "sub-boxes" (register / immediate / label / memory).
-    Blocks **generate assembly text one-way** (no asm→blocks parser) into the same
-    pipeline.
+  - **Visual blocks** — each instruction is a block with operand slots (register
+    dropdown / immediate / label / memory offset). Blocks **generate assembly text
+    one-way** (no asm→blocks parser) into the same pipeline. Built with native
+    Compose, not a WebView.
 - **Debugger-style execution** — step, breakpoints, live registers / memory /
   console.
 
@@ -28,13 +28,17 @@ phone's own CPU, with a debugger-style UX and a visual block editor.
    allows it. This is the proven **Termux mechanism**.
 3. **Sideload-only.** Google Play requires targetSdk 34+, so this app cannot ship
    on Play. Distributed as a sideloaded APK.
-4. arm32 requires a CPU that still implements AArch32 at EL0.
+4. arm32 requires a CPU/kernel that still executes AArch32 at EL0. Note this is
+   *not* implied by `ro.product.cpu.abilist32` being empty: that only says Android
+   supports no 32-bit apps. Static ELFs need no 32-bit system libraries, so arm32
+   runs on 64-bit-only *Android* builds whose kernel keeps `CONFIG_COMPAT`
+   (verified on a REDMI Note 15 Pro, Android 16).
 
 ## Architecture
 
 ```
 Compose UI (Kotlin)
-  authoring: [ Text editor ]  ⇄  [ Block editor (Blockly WebView) ]──gen──▶ asm text
+  authoring: [ Text editor ]  ⇄  [ Block editor (Compose) ]──gen──▶ asm text
   arch mode switch (arm32/arm64) • Run • debugger panel (regs/mem/console)
         │  JNI
         ▼
@@ -44,27 +48,28 @@ Native bridge (C++, app/src/main/cpp)
   └─ debug mode: fork; child PTRACE_TRACEME + execv; parent = tracer
         │
         ▼
-Bundled toolchain (Android-native binaries, shipped as lib*.so in jniLibs)
-  arm64-v8a/   libas64.so  libld.so
-  armeabi-v7a/ libas32.so  libld.so
+Bundled toolchain (Android-native binaries, shipped as assets)
+  assets/toolchain/arm64/  as  ld.bfd  + dependency .so
+  assets/toolchain/arm32/  as  ld.bfd  + dependency .so
+  extracted once to filesDir/toolchain/<arch>, exec'd with LD_LIBRARY_PATH
 ```
 
 ### The permission story
-- **Toolchain binaries** ship in `jniLibs/<abi>/` named `lib*.so`; the installer
-  extracts them to `nativeLibraryDir` read-only **with exec permission** — exec-able
-  regardless of policy. Requires `useLegacyPackaging = true` +
-  `android:extractNativeLibs="true"`.
+- **Toolchain binaries** ship as **assets** (not jniLibs: deps like `libz.so.1` /
+  `libctf.so.0` don't match jniLibs' `*.so` rule). `AsmEngine.ensureToolchain()`
+  extracts them to `filesDir/toolchain/<arch>` once per version stamp and chmods
+  them executable; they run with `LD_LIBRARY_PATH` pointing there. This relies on
+  the same targetSdk-28 leniency as the generated binary.
 - **Generated output binary** is created at runtime in `/data/data/<pkg>/files/`
   and exec'd there — this is the part that needs the targetSdk-28 leniency.
 - **Static linking** (`ld -static`, entry `_start`, no libc) → self-contained ELF
   issuing raw `svc #0` syscalls. "Hello world" = `write` + `exit`.
 
 ### Compile pipeline (per run)
-1. Write editor text → `files/prog.s`.
-2. arm64: `libas64.so prog.s -o prog.o` → `libld.so -static -e _start prog.o -o prog`
-   arm32: `libas32.so prog.s -o prog.o` → `libld.so -static -e _start prog.o -o prog`
-   (One multi-target `ld` (`--enable-targets`); two `as` builds since `as` is
-   single-target.)
+1. Write editor text (or the block generator's output) → `files/work/<arch>/prog.s`.
+2. `as -aln=prog.lst prog.s -o prog.o` → `ld.bfd -static -e _start -Map=prog.map
+   prog.o -o prog`, using the extracted per-arch toolchain. The listing + map feed
+   `LineMap` for the debugger's tap-line breakpoints.
 3. `chmod 0700 prog`, then run or debug.
 
 ### Run mode
@@ -79,14 +84,19 @@ output to console; report exit code / signal. (Shared C++ path with debug mode.)
 - Breakpoints: patch `brk #0` (`0xD4200000`, arm64) / `bkpt` (arm32) via
   `PTRACE_POKETEXT`, restore on hit. Memory: `/proc/<pid>/mem`.
 
-### Visual block editor (Blockly in WebView)
-- WebView hosting **locally-bundled Blockly** (offline) + JS bridge.
-- Custom **arch-aware** instruction blocks + operand sub-boxes (register dropdown
-  swaps x0–x30 ↔ r0–r15 with mode; immediate, label, memory `[reg,#off]`).
-- Blockly code generator → asm lines → same pipeline.
-- **Old-device handling:** pin a Blockly version compatible with the minSdk-24
-  Chromium; if WebView is too old, disable block mode with a message — text mode
-  and real exec never depend on the WebView.
+### Visual block editor (native Compose)
+- A program is one flat list of statement blocks inside `_start`; the only nesting
+  is a single operand slot on `add`/`sub` and `cmp`. That narrowness is what lets a
+  plain list UI replace a general block-graph editor.
+- **Arch-aware**: register dropdowns swap x0–x30/sp ↔ r0–r15/sp with the mode, and
+  `LoadAddr` emits `adr` (ARM64) or `ldr =label` (ARM32).
+- Model + generator live in `engine/BlockProgram.kt` — pure Kotlin, no Android
+  dependency, unit-tested against the seeded examples.
+- Editing: long-press drag to reorder, dropdown registers, inline immediates and
+  labels, an operand slot that toggles register ⇄ immediate.
+- **Arch switch** remaps register *names* only; it cannot translate the syscall
+  convention (ARM64 x8/64/93 vs ARM32 r7/4/1), so an untouched example is swapped
+  wholesale instead — mirroring how the text buffer behaves.
 
 ## Toolchain sourcing
 Extract prebuilt **Android-native binutils** (`as`, `ld`) for `aarch64` and `arm`
@@ -107,13 +117,11 @@ the NDK. **License:** binutils is GPLv3 — bundle/offer source (see README).
   `libz.so.1`/`libctf.so.0` don't match jniLibs' `*.so` rule; extracted to
   `filesDir/toolchain/<arch>` at first run and exec'd with `LD_LIBRARY_PATH`.
 - `app/src/main/assets/smoke/hello_arm64` — known-good static ELF fixture.
-- `app/src/main/assets/blockly/` — Blockly lib, `arm_blocks.js`,
-  `arm_generator.js`, `index.html` (TODO)
 - Kotlin: `MainActivity`, `EditorScreen`, `AsmViewModel`, `DebuggerScreen`,
   `DebugViewModel`, `engine/{AsmEngine,NativeBridge,ArchMode,DebugBridge,
-  DebugSession,DebugState}`. TODO: `BlockEditorScreen`, `BlocklyBridge`.
+  DebugSession,DebugState,BlockProgram}`, `ui/BlockEditor.kt`.
 
-## Build order / status (updated 2026-06-10, evening)
+## Build order / status (updated 2026-08-22)
 0. ✅ Docs: `PLAN.md`, `CLAUDE.md`, `README.md`.
 1. ✅ Gradle/NDK config (targetSdk 28, ABIs, CMake) + skeleton UI (editor + arch
    toggle + Run + console). Builds & installs.
@@ -151,7 +159,17 @@ the NDK. **License:** binutils is GPLv3 — bundle/offer source (see README).
    (Continue runs to exit), msg bytes visible in the memory dump, hello-world
    output + exit 0, no `avc: denied`, no orphaned tracees. Run path regression
    OK with the new flags. Still to re-verify on the Redmi Note 8T.
-6. ☐ Blockly block editor + text⇄block toggle. **NEXT**
+6. ✅ Visual block editor + text⇄block toggle, **native Compose** (no WebView).
+   `engine/BlockProgram.kt` holds the model and one-way generator; `ui/BlockEditor.kt`
+   is the editor (drag-to-reorder, arch-aware register dropdowns, operand slots).
+   Arch switch remaps registers and swaps an untouched example so the syscall
+   convention stays correct. **Verified on device** (REDMI Note 15 Pro, Android 16):
+   ARM64 blocks → "Hello, ARM64" exit 0; ARM32 blocks → "Hello, ARM32" exit 0; no
+   `avc: denied`. Generator pinned by `BlockProgramTest` (9 JVM tests) against the
+   seeded text examples.
+   *A Blockly-in-WebView implementation was built first and removed: it needed a
+   ~1 MB vendored library, a JS bridge, and an untestable old-WebView fallback,
+   for the same amount of our own code. See ADR 0002.*
 
 ## Verification
 - **arm64 hello-world**: write→assemble→link→run; output in console; exit 0.
@@ -159,8 +177,8 @@ the NDK. **License:** binutils is GPLv3 — bundle/offer source (see README).
   error on a 64-bit-only target.
 - **exec policy**: confirm exec from `files/` works on Android 10–14 (targetSdk 28).
 - **Debugger**: breakpoint, run-to-break, single-step, register change, memory read.
-- **Block editor**: blocks→asm matches text version & runs; arch-aware palette;
-  old-WebView fallback.
+- **Block editor**: blocks→asm matches the text version & runs; arch-aware
+  registers; arch switch keeps the syscall convention correct.
 - `./gradlew installDebug`; watch logcat for SELinux `avc: denied` (signals the
   exec path regressed).
 
