@@ -198,6 +198,9 @@ asked). Commits so far cover scaffold→config→skeleton→exec-validation→ar
 
 ## Build / install / test
 - Build + install debug: `./gradlew installDebug`
+- CI: `.github/workflows/build.yml` (push/PR to `master`, or "Run workflow" in the
+  Actions tab) runs `test` + `assembleDebug` and uploads the debug-signed APK.
+  Debug only — no signing secrets, no release variant.
 - Run unit/instrumented tests: `./gradlew test` / `connectedAndroidTest`.
   JVM suite = `LineMapTest` (listing/map parsing), `StripCommentsTest`
   (`AsmViewModel.stripComments`; `//` vs `@` per arch, block comments, comment
