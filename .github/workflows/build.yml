@@ -30,11 +30,12 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # The runner image ships an Android SDK with the licences already accepted, so
-      # AGP downloads platform 36, the build tools and the NDK itself. ANDROID_HOME is
-      # set for us, which is what local.properties would otherwise be for.
+      # v4, not v3: Google stopped serving the deprecated `tools` package, which v3
+      # installs by default, so v3 fails with "Failed to find package 'tools'". v4 only
+      # installs platform-tools; AGP then downloads platform 36, the build tools and the
+      # NDK itself, and ANDROID_HOME is set for us (that is what local.properties is for).
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Unit tests
         run: ./gradlew test --stacktrace
